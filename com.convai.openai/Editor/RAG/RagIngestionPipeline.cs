@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading.Tasks;
 using UnityEngine;
 using OpenAI.RAG;
@@ -13,19 +15,30 @@ namespace OpenAI.RAG.Editor
     /// semantically coherent chunks, generating OpenAI embeddings in batches, and uploading them
     /// into the configured vector store provider (Local, Supabase, Pinecone, or Qdrant).
     /// </summary>
+    public sealed class RagIngestionMetadata
+    {
+        public string corporationCode;
+        public string factoryCode;
+        public string machineName;
+        public string tags;
+        public string documentSummary;
+    }
+
     public static class RagIngestionPipeline
     {
-        /// <summary>
-        /// Ingests a collection of document files or directory paths into the vector database.
-        /// </summary>
-        /// <param name="config">The active RAG configuration asset.</param>
-        /// <param name="filePaths">List of file or directory paths to ingest.</param>
-        /// <param name="adminApiKeyOverride">Optional admin/write API key for cloud databases.</param>
-        /// <param name="onProgress">Progress callback reporting normalized progress (0.0 to 1.0) and status message.</param>
-        /// <returns>A tuple of (files processed count, chunks uploaded count, error message if any).</returns>
+        public static Task<(int filesProcessed, int chunksUploaded, string error)> IngestFilesAsync(
+            RagConfig config,
+            IReadOnlyList<string> filePaths,
+            string adminApiKeyOverride = null,
+            Action<float, string> onProgress = null)
+        {
+            return IngestFilesAsync(config, filePaths, null, adminApiKeyOverride, onProgress);
+        }
+
         public static async Task<(int filesProcessed, int chunksUploaded, string error)> IngestFilesAsync(
             RagConfig config,
             IReadOnlyList<string> filePaths,
+            RagIngestionMetadata ingestionMetadata,
             string adminApiKeyOverride = null,
             Action<float, string> onProgress = null)
         {
@@ -37,6 +50,14 @@ namespace OpenAI.RAG.Editor
             if (filePaths == null || filePaths.Count == 0)
             {
                 return (0, 0, "No file paths provided for ingestion.");
+            }
+
+            string resolvedFactoryCode = !string.IsNullOrWhiteSpace(ingestionMetadata?.factoryCode)
+                ? ingestionMetadata.factoryCode.Trim().ToUpperInvariant()
+                : config.GetEffectiveFactoryCode();
+            if (string.IsNullOrWhiteSpace(resolvedFactoryCode))
+            {
+                return (0, 0, "Factory Code is mandatory for document ingestion. Set Factory Code in the RAG Ingestion window or RagConfig.");
             }
 
             // Validate provider creation
@@ -150,6 +171,33 @@ namespace OpenAI.RAG.Editor
 
                 if (chunks != null && chunks.Count > 0)
                 {
+                    string corpCode = !string.IsNullOrWhiteSpace(ingestionMetadata?.corporationCode)
+                        ? ingestionMetadata.corporationCode.Trim().ToUpperInvariant()
+                        : config.GetEffectiveCorporationCode();
+                    string facCode = resolvedFactoryCode;
+                    string machineName = ingestionMetadata?.machineName?.Trim() ?? string.Empty;
+                    string docTags = ingestionMetadata?.tags?.Trim() ?? string.Empty;
+                    string summary = !string.IsNullOrWhiteSpace(ingestionMetadata?.documentSummary)
+                        ? ingestionMetadata.documentSummary.Trim()
+                        : BuildAutoSummary(fileName, rawText);
+
+                    // Scope chunk ids to tenant + full file name (with extension) so the same file name in
+                    // another factory, or 'manual.pdf' vs 'manual.docx', no longer overwrite each other.
+                    string scopedDocId = BuildScopedDocumentId(chunks[0].documentId, corpCode, facCode, fileName);
+
+                    for (int cIdx = 0; cIdx < chunks.Count; cIdx++)
+                    {
+                        var ch = chunks[cIdx];
+                        ch.documentId = scopedDocId;
+                        ch.id = $"{scopedDocId}_{ch.chunkIndex}";
+                        ch.corporationCode = corpCode;
+                        ch.factoryCode = facCode;
+                        ch.machineName = machineName;
+                        ch.tags = docTags;
+                        ch.documentSummary = summary;
+                        ch.metadataJson = ch.BuildMergedMetadataJson();
+                    }
+
                     allChunks.AddRange(chunks);
                     filesProcessed++;
                 }
@@ -158,6 +206,34 @@ namespace OpenAI.RAG.Editor
             if (allChunks.Count == 0)
             {
                 return (filesProcessed, 0, "No text chunks generated from the extracted documents.");
+            }
+
+            onProgress?.Invoke(0.28f, "Removing previous versions of the staged documents...");
+
+            // Remove stale chunks from earlier versions of these documents (a shorter re-ingest would
+            // otherwise leave trailing chunks behind). Pinecone is skipped: serverless indexes do not
+            // support delete-by-metadata-filter.
+            var docIds = allChunks.Select(c => c.documentId).Where(d => !string.IsNullOrEmpty(d)).Distinct().ToList();
+            foreach (var docId in docIds)
+            {
+                (bool ok, string error) del = (true, null);
+                if (provider is QdrantVectorProvider qdrant)
+                {
+                    del = await qdrant.DeleteByDocumentIdAsync(docId, adminApiKeyOverride);
+                }
+                else if (provider is SupabaseVectorProvider supabase)
+                {
+                    del = await supabase.DeleteByDocumentIdAsync(docId, adminApiKeyOverride);
+                }
+                else if (config.backendType == VectorBackendType.LocalBakedAsset && config.localDatabase?.chunks != null)
+                {
+                    config.localDatabase.chunks.RemoveAll(c => c != null && string.Equals(c.documentId, docId, StringComparison.Ordinal));
+                }
+
+                if (!del.ok)
+                {
+                    return (filesProcessed, 0, $"Failed to remove previous chunks for document '{docId}' from {config.backendType}: {del.error}");
+                }
             }
 
             onProgress?.Invoke(0.30f, $"Prepared {allChunks.Count} chunks from {filesProcessed} files. Initializing embeddings client...");
@@ -196,9 +272,22 @@ namespace OpenAI.RAG.Editor
                     return (filesProcessed, chunksUploaded, $"OpenAI Embeddings returned {embeddings?.Count ?? 0} vectors but expected {currentBatchSize}.");
                 }
 
-                // Assign embedding vectors to chunks
+                // Assign embedding vectors to chunks, validating dimensionality against the configured store
+                int expectedDims = config.dimensions;
+                if (config.backendType == VectorBackendType.LocalBakedAsset && config.localDatabase?.chunks != null)
+                {
+                    // An existing local asset fixes the dimensionality to whatever is already stored in it.
+                    var existing = config.localDatabase.chunks.FirstOrDefault(c => c != null && c.embedding != null && c.embedding.Length > 0 && !batch.Contains(c));
+                    if (existing != null) expectedDims = existing.embedding.Length;
+                }
                 for (int b = 0; b < currentBatchSize; b++)
                 {
+                    int gotDims = embeddings[b]?.Length ?? 0;
+                    if (expectedDims > 0 && gotDims != expectedDims)
+                    {
+                        return (filesProcessed, chunksUploaded,
+                            $"Embedding dimension mismatch: model '{config.embeddingModel}' returned {gotDims}-d vectors but the vector store expects {expectedDims}-d. Align RagConfig.dimensions (and the collection/table/local asset) with the embedding model.");
+                    }
                     batch[b].embedding = embeddings[b];
                 }
 
@@ -214,6 +303,27 @@ namespace OpenAI.RAG.Editor
 
             onProgress?.Invoke(1.0f, $"Ingestion completed: {filesProcessed} files, {chunksUploaded} chunks stored.");
             return (filesProcessed, chunksUploaded, null);
+        }
+
+        private static string BuildScopedDocumentId(string baseDocId, string corpCode, string facCode, string fileName)
+        {
+            string scope = $"{corpCode ?? string.Empty}|{facCode ?? string.Empty}|{(fileName ?? string.Empty).ToLowerInvariant()}";
+            using (var md5 = MD5.Create())
+            {
+                byte[] hash = md5.ComputeHash(Encoding.UTF8.GetBytes(scope));
+                var sb = new StringBuilder(10);
+                for (int k = 0; k < 5; k++) sb.Append(hash[k].ToString("x2"));
+                string prefix = string.IsNullOrEmpty(baseDocId) ? "document" : baseDocId;
+                return $"{prefix}_{sb}";
+            }
+        }
+
+        private static string BuildAutoSummary(string fileName, string rawText)
+        {
+            if (string.IsNullOrWhiteSpace(rawText)) return fileName ?? string.Empty;
+            string cleaned = rawText.Replace("\r", " ").Replace("\n", " ").Trim();
+            while (cleaned.Contains("  ")) cleaned = cleaned.Replace("  ", " ");
+            return cleaned.Length > 140 ? cleaned.Substring(0, 140).TrimEnd() + "..." : cleaned;
         }
 
         /// <summary>

@@ -51,7 +51,9 @@ ConversationalAIOpenSource/
 │       │   ├── Providers/             (LocalAssetVectorProvider.cs, PineconeVectorProvider.cs,
 │       │   │                           QdrantVectorProvider.cs, RagLocalIndex.cs,
 │       │   │                           SupabaseVectorProvider.cs, VectorProviderFactory.cs)
-│       │   └── RuntimeBridge/         (RagConversationBridge.cs, RagLocalCache.cs)
+│       │   ├── RuntimeBridge/         (RagConversationBridge.cs, RagLocalCache.cs)
+│       │   └── Sync/                  (KnowledgeSyncContracts.cs, OfflineKnowledgeStore.cs, BulkExportSyncSource.cs,
+│       │                               HttpJsonSyncSource.cs, HttpJsonSyncSink.cs, RagHttp.cs)
 │       └── Scripts/                   (AgentToolRegistry.cs, ArtureRelaySettings.cs, OpenAIConfig.cs,
 │                                       OpenAIWebSocketEvents.cs, RealtimeConversationManager.cs,
 │                                       RealtimeTextChatProp.cs, ToolBindings.cs, ToolCallState.cs)

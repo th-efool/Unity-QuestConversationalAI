@@ -5,37 +5,40 @@
 
 ---
 
-## 1. Architectural Overview (Zero-Network-Wait Local RAG)
+## 1. Architectural Overview (Offline Knowledge Store + Pluggable Sync)
 
-To eliminate 1,000–2,500 ms of live remote vector DB + embedding round-trips during a voice conversation, the RAG subsystem pre-syncs the remote knowledge base into an in-memory + disk-persisted index (`RagLocalCache` + `RagLocalIndex`) at startup:
+Retrieval never waits on a remote database. Everything the model searches lives in an on-device store, and pluggable sources and sinks keep that store in sync with the systems of record.
 
 ```text
-Application Startup (RagConversationBridge.Register -> StartLocalCache)
+RagConversationBridge.Register -> StartLocalCache -> RagLocalCache.InitializeAsync
    │
-   ├──► Phase 1 (~5 ms): RagLocalCache loads local JSON snapshot from
-   │                     Application.persistentDataPath/rag_cache_<backend>_<collection>.json
-   │                     into RagLocalIndex (instant readiness before first user utterance!).
-   │
-   ├──► Phase 2 (Background): If _provider implements IBulkExportProvider (Qdrant, Pinecone,
-   │                          Supabase, LocalBakedAsset), calls ExportAllAsync() to pull all
-   │                          chunks + embeddings, atomic-swaps RagLocalIndex, and saves to disk.
-   │
-   └──► Phase 3 (Background): If warmUpEmbeddingsOnStart == true, batches up to 6 key phrases
-                              in a single OpenAI /v1/embeddings call to prime the TLS connection
-                              pool and populate the 64-entry LRU query embedding cache.
+   ├─ 1. Load OfflineKnowledgeStore from persistentDataPath/rag_store_<sha1(v1|model|dims|tenant)>.bin
+   │     (a few ms; records + per-source cursors + outbox) -> RagLocalIndex built on a worker thread -> ready offline.
+   ├─ 2. Register the configured vector DB as a source "kb:<backend>:<hash(uri|collection)>" via
+   │     BulkExportSyncSource. Stale kb:* sources from a previous backend are purged.
+   │     Attach plugins: bridge.syncSources/syncSinks, AddSyncSource/AddSyncSink, and every enabled
+   │     KnowledgeSyncSource/SinkComponent in KnowledgeSyncPlugins (discoverSceneSyncPlugins).
+   ├─ 3. First sync pass, then embedding warm-up (warmUpEmbeddingsOnStart).
+   └─ 4. Every frame: bridge.Update -> cache.Tick() starts a pass when a source is due or the outbox has work.
 
-Runtime Query Execution (RagConversationBridge.ExecuteRetrieveContextAsync)
-   │
-   ├──► Path A — BM25 Lexical Fast-Path (< 0.5 ms, ZERO network calls):
-   │             RagLocalIndex.SearchLexical(query) runs BM25 over tokenized chunks.
-   │             If topBM25 >= lexicalFastPathThreshold (default 2.2), returns immediately!
-   │
-   ├──► Path B — Local Semantic Cosine Search (< 2 ms if query embedding cached, ~120 ms on warm socket):
-   │             Gets query vector (from LRU cache or warm OpenAI /v1/embeddings socket) and runs
-   │             L2-normalized dot-product over RagLocalIndex.SearchSemantic().
-   │
-   └──► Path C — Live Remote Provider Fallback:
-                 Only used if enableLocalCache == false or the local index has 0 entries.
+Sync pass (single-flight; reruns if a new request arrives mid-pass):
+   push outbox -> pull due sources (cursor, FullResync, Tenant) -> embed records with no vector
+   -> rebuild index off-thread and swap it in -> save the store atomically
+   -> OnSyncCompleted(report); OnManifestChanged only when the document set changed.
+   A failed source backs off at 15s, 30s, 60s... capped at its interval. App pause/quit -> FlushToDisk().
+
+Authority (RagRecordAuthority):
+   Remote = mirrored; each pull overwrites; IsFullSnapshot deletes missing records.
+   Local  = app-owned (UpsertLocal/DeleteLocal); changes are queued in the outbox (coalesced per record,
+            fresh OpId). An op leaves the outbox once every sink that Accepts(sourceId) accepts it, or any sink
+            rejects it permanently. Pulls never overwrite or delete a record with a pending op.
+
+Query (RagConversationBridge.SearchCoreAsync -> RagLocalCache.SearchAsync):
+   A. BM25 fast path (<0.5 ms, no network) when the top hit covers >= lexicalConfidence of the query terms.
+   B. Cosine search over normalized vectors (<2 ms with a cached query embedding).
+      Offline / no embedder / no semantic hit -> fall back to the lexical results.
+   C. Live provider query, only when the cache is not ready, or when it returned nothing and the vector DB
+      is not mirrored (!MirrorsKnowledgeBase).
 ```
 
 ---
@@ -44,16 +47,22 @@ Runtime Query Execution (RagConversationBridge.ExecuteRetrieveContextAsync)
 
 | File Path (under `com.convai.openai/Runtime/RAG/`) | Class / Interface | Exact Responsibility |
 | :--- | :--- | :--- |
-| `Models/RagConfig.cs` | `RagConfig : ScriptableObject` | Stores active `backendType` (`LocalBakedAsset`, `SupabasePgVector`, `Pinecone`, `Qdrant`), per-provider credential slots (`qdrant*`, `pinecone*`, `supabase*`), retrieval mode (`AgenticToolCall` vs `ProactiveContextInjection`), and local cache settings (`enableLocalCache`, `persistLocalCacheToDisk`, `warmUpEmbeddingsOnStart`, `lexicalFastPathThreshold`). |
-| `Models/RagModels.cs` | `RagBackendType`, `RagRetrievalMode`, `DocumentChunk`, `RagSearchResult` | Core serializable data models and enums for chunks, metadata, and search results. |
+| `Models/RagConfig.cs` | `RagConfig : ScriptableObject` | Stores active `backendType` (`LocalBakedAsset`, `SupabasePgVector`, `Pinecone`, `Qdrant`), per-provider credential slots (`qdrant*`, `pinecone*`, `supabase*`), optional tenant overrides (`corporationCodeOverride`, `factoryCodeOverride`, `GetEffectiveTenantFilter()`), retrieval mode (`AgenticToolCall` vs `ProactiveContextInjection`), and local store settings (`enableLocalCache`, `persistLocalCacheToDisk`, `warmUpEmbeddingsOnStart`, `lexicalConfidence`) and sync settings (`enableBackgroundSync`, `syncIntervalSeconds`, `embedRecordsWithoutVectors`). Per-backend profile fields ship empty and win over `databaseUri`/`collectionOrTableName` when set (`GetEffective*`). |
+| `Models/RagModels.cs` | `RagBackendType`, `RagRetrievalMode`, `RagTenantFilter`, `RagDocumentManifestEntry`, `DocumentChunk`, `RagSearchResult` | Core serializable data models and enums. `RagTenantFilter` scopes queries and exports by `corporationCode` and `factoryCode` (`FingerprintKey`, `Matches()`). `RagDocumentManifestEntry` summarizes ingested manuals (`sourceName`, `corporationCode`, `factoryCode`, `tags`, `documentSummary`) for session memory. |
 | `Models/LocalVectorDatabaseSO.cs` | `LocalVectorDatabaseSO : ScriptableObject` | Offline ScriptableObject asset storing baked `List<DocumentChunk>` vectors inside the Unity project/build. |
-| `Core/IVectorStoreProvider.cs` | `IVectorStoreProvider` | Base provider contract: `ProviderName`, `InitializeAsync`, `UpsertChunksAsync`, `DeleteAllAsync`, `QueryAsync`, `TestConnectionAsync`. |
-| `Interfaces/IBulkExportProvider.cs` | `IBulkExportProvider` | Bulk sync contract: `Task<(List<DocumentChunk> chunks, string error)> ExportAllAsync(string apiKeyOverride = null)`. Implemented by **all 4 providers**. |
+| `Core/IVectorStoreProvider.cs` | `IVectorStoreProvider` | Base provider contract: `ProviderName`, `InitializeAsync`, `UpsertChunksAsync`, `DeleteAllAsync`, `QueryAsync(..., RagTenantFilter tenantFilter = null)`, `TestConnectionAsync`. |
+| `Interfaces/IBulkExportProvider.cs` | `IBulkExportProvider` | Bulk sync contract: `Task<(List<DocumentChunk> chunks, string error)> ExportAllAsync(string apiKeyOverride = null, RagTenantFilter tenantFilter = null)`. Implemented by **all 4 providers** with tenant filtering. |
 | `Core/VectorMath.cs` | `VectorMath` | SIMD-friendly cosine similarity, dot product, and L2 normalization utilities. |
 | `Core/OpenAIEmbeddingClient.cs` | `OpenAIEmbeddingClient` | Calls `POST https://api.openai.com/v1/embeddings` (`text-embedding-3-small`, 1536 dims) for single (`GetEmbeddingAsync`) or batched (`GetEmbeddingsBatchAsync`) texts using `UnityWebRequest`. |
-| `Providers/RagLocalIndex.cs` | `RagLocalIndex`, `RagIndexEntry` | Thread-safe, zero-dependency in-memory index. L2-normalizes vectors on construction for fast dot-product cosine similarity (`SearchSemantic`) and builds an inverted token dictionary with IDF weights for `<0.5 ms` BM25 search (`SearchLexical`). |
-| `RuntimeBridge/RagLocalCache.cs` | `RagLocalCache` | Orchestrates disk snapshot load/save (`rag_cache_*.json`), background `IBulkExportProvider.ExportAllAsync()` sync, 64-entry LRU query embedding cache, startup batch warm-up (`WarmUpAsync`), and two-tier query routing (`QueryAsync`). |
-| `RuntimeBridge/RagConversationBridge.cs` | `RagConversationBridge : MonoBehaviour` | Bridges `RealtimeConversationManager` and the RAG engine. Registers `search_knowledge_base` in `AgentToolRegistry` (Agentic mode) or hooks `onUserTranscript` with debounce (Proactive mode). Logs `[Latency] RAG search_knowledge_base: X ms`. |
+| `Providers/RagLocalIndex.cs` | `RagLocalIndex`, `RagIndexEntry` | Thread-safe, zero-dependency in-memory index (binary `FileVersion = 2` with `corporationCode`, `factoryCode`, `tags`, `documentSummary`). L2-normalizes vectors on construction for fast dot-product cosine similarity (`SearchSemantic`) and builds an inverted token dictionary with IDF weights for `<0.5 ms` BM25 search (`SearchLexical`). |
+| `RuntimeBridge/RagLocalCache.cs` | `RagLocalCache : IDisposable` | Sync engine and search front-end over `OfflineKnowledgeStore`. Loads and saves `rag_store_<hash>.bin`. Deletes legacy `rag_cache_*.bin` files and other tenants' store files, except ones with a pending outbox. Auto-registers the vector DB through `BulkExportSyncSource`. Runs single-flight passes with `Tick()`, `SyncNowAsync` and `RequestSync` (push, pull, embed, index swap, save), with per-source schedules and backoff. Also provides `UpsertLocal`, `DeleteLocal`, `AddSource`/`AddSink`, `FlushToDisk`, `Dispose`, the events `OnCacheReady`, `OnManifestChanged` and `OnSyncCompleted`, a 256-entry query embedding cache, `WarmUpAsync`, and `SearchAsync` (lexical, then semantic, then lexical-offline fallback). |
+| `Sync/KnowledgeSyncContracts.cs` | `RagRecordAuthority`, `KnowledgePullRequest`, `KnowledgePullResult`, `IKnowledgeSyncSource`, `KnowledgeOutboxItem`, `KnowledgePushResult`, `IKnowledgeSyncSink`, `KnowledgeSyncSourceComponent`, `KnowledgeSyncSinkComponent`, `KnowledgeSyncPlugins`, `KnowledgeSyncReport` | The plugin contracts. The component base classes add themselves to the static `KnowledgeSyncPlugins` registry in `OnEnable` and remove themselves in `OnDisable`. |
+| `Sync/OfflineKnowledgeStore.cs` | `OfflineKnowledgeStore` | Thread-safe store with no Unity dependency. Holds records keyed by `sourceId\u001f id`, cursors, and the outbox (coalesced per record, with a `DoneSinks` list per op). Provides `ApplyPull`, `UpsertLocal`/`DeleteLocal`, `PeekOutbox`/`CompleteOutbox`, `GetMissingEmbeddings`/`SetEmbedding` (rejected if the text changed), `SnapshotEntries`, and `PurgeSource`. Binary format `KSTR` v1 with the pending-outbox count in the header (`PeekPendingOutbox`). Writes go to a temp file that then replaces the original, under a static file lock. |
+| `Sync/BulkExportSyncSource.cs` | `BulkExportSyncSource` | Adapts any `IBulkExportProvider` as a Remote full-snapshot source. |
+| `Sync/HttpJsonSyncSource.cs` | `HttpJsonSyncSource : KnowledgeSyncSourceComponent` | No-code REST/JSON source. Maps fields to records (`itemsPath`, `idField`, `titleField`, `textTemplate`/`textFields`, `machineNameField`, `tagsField`, `deletedField`). Supports full snapshot or incremental pulls (`?since=<max updatedAt>`) and drops records that belong to another tenant. |
+| `Sync/HttpJsonSyncSink.cs` | `HttpJsonSyncSink : KnowledgeSyncSinkComponent` | No-code backup sink that POSTs `{items:[{opId, op, sourceId, id, changedAt, record}]}`. A 2xx accepts all items, or the response can list `acceptedOpIds`/`rejectedOpIds`. On a permanent 4xx it retries each item alone to isolate the bad one. |
+| `Sync/RagHttp.cs` | `RagHttp`, `RagHttpHeader` | Awaitable `UnityWebRequest` helper (main thread) with cancellation. `PermanentFailure` is true for a 4xx other than 408/429. |
+| `RuntimeBridge/RagConversationBridge.cs` | `RagConversationBridge : MonoBehaviour` | Bridges `RealtimeConversationManager` and the RAG engine. Registers `search_knowledge_base` in `AgentToolRegistry` (Agentic mode) or hooks `onUserTranscript` with debounce (Proactive mode). Fires `OnKnowledgeManifestReady` and exposes `GetKnowledgeManifest()`. Logs `[Latency] RAG search_knowledge_base: X ms`. |
 | `Providers/VectorProviderFactory.cs` | `VectorProviderFactory` | Instantiates the active `IVectorStoreProvider` based on `RagConfig.backendType`. |
 | `Providers/QdrantVectorProvider.cs` | `QdrantVectorProvider` | REST client for Qdrant Cloud (`/collections/{name}/points/scroll` with `with_vector: true` for `ExportAllAsync`, `/points/search` for live query). |
 | `Providers/PineconeVectorProvider.cs` | `PineconeVectorProvider` | Dual-schema REST client for Pinecone Serverless: supports both standard Vector API (`2024-07`: `/vectors/list` + `/vectors/fetch`) and Document Schema API (`2026-07`: `/namespaces/{ns}/documents/list` + `/documents/fetch`). |
@@ -73,6 +82,19 @@ Runtime Query Execution (RagConversationBridge.ExecuteRetrieveContextAsync)
 
 ---
 
+### Offline Store & Sync Invariants (DO NOT BREAK)
+1. **Never block a query on sync.** Searches read whichever `RagLocalIndex` is current. A new index is built in `Task.Run` from `SnapshotEntries` and swapped in afterwards. Entries in the store are immutable: replace them, never modify them in place. They are already normalized, so build with `new RagLocalIndex(entries, vectorsAlreadyNormalized: true)` and never re-normalize arrays that a live index shares.
+2. **Never mutate caller or asset vectors.** `OfflineKnowledgeStore` clones and normalizes every incoming `embedding`.
+3. **Unpushed local work is never dropped.** `ApplyPull` (including full snapshots), `PurgeSource` and the cleanup of other tenants' store files all skip records and files that have a pending outbox op. An ack only counts when its `OpId` is still the current op for that record.
+4. **Push before pull** in every pass, so a pull cannot bring back a stale server copy over a local edit.
+5. **All `RagLocalCache` and plugin calls happen on the Unity main thread.** Only index builds and file IO go to worker threads. Sources and sinks return errors in their result instead of throwing.
+6. **The store fingerprint is `v1|embeddingModel|dimensions|tenant`.** Changing the model or dimensions creates a new store, because vectors from different models are not comparable. Changing the backend only retires the old `kb:*` source.
+7. **`OnManifestChanged` and the bridge's `OnKnowledgeManifestReady` fire only when the document set changes.** Consumers resend `session.update` on that event, so firing it on every sync would spam the realtime session.
+8. **Nothing syncs or saves before the disk load finishes.** `_loadCompleted` gates `Tick`, `EnsureSyncRunning`, `SaveAsync` and `FlushToDisk`. Without this gate, an early pass saved the still-empty in-memory store over the file on disk, losing the offline knowledge base on the next launch. Local writes made before the load finishes are replayed by `MergeLoadedStore`.
+9. **When cleaning up other store files, compare file names, not paths.** `persistentDataPath` uses `/`, `GetFiles` returns backslashes, and Mono's `GetFullPath` does not normalize them, so the active store was mistaken for another tenant's file and deleted.
+10. **Untagged = shared.** A chunk or machine with no corporation/factory code is visible to every tenant at that level; tagged data must match exactly. This holds everywhere: `RagTenantFilter.Matches`, the Qdrant `should` clause (match code | "" | is_empty), the Pinecone `$in [code, ""]`, the Supabase `and=(or(...))` filter, and arture-appsite `machineScope`. Never reintroduce a strict equality filter, because untagged legacy data would disappear.
+11. **Qdrant strict mode.** A cluster without payload indexes rejects filtered requests with `400 Index required`. `QdrantVectorProvider` then sets `_serverFilterUnsupported`, retries without the server filter (over-fetching ×10 on search), and filters on the client. Ingestion (`EnsureCollectionExistsAsync`) creates keyword indexes on `corporation_code`/`factory_code`, which restores server-side filtering.
+
 ## 4. Where to Butt In (Extension Points for Agents)
 
 ### Hook A: Adding a 5th Vector Store Backend (e.g., `Weaviate`, `Milvus`, `Chroma`)
@@ -83,10 +105,22 @@ Runtime Query Execution (RagConversationBridge.ExecuteRetrieveContextAsync)
 5. Expose the new fields in `com.convai.openai/Editor/RAG/RagConfigEditor.cs` and `RagKnowledgeBaseWindow.cs`.
 
 ### Hook B: Tuning BM25 vs. Semantic Search Thresholds
-- Adjust `lexicalFastPathThreshold` on `RagConfig` (default `2.2f`):
-  - Lower values (`1.5f`) favor `<0.5 ms` zero-network BM25 keyword matches.
-  - Higher values (`3.5f`) or `0f` force semantic cosine vector search.
+- Adjust `lexicalConfidence` on `RagConfig` (0.2-1, default `0.6`: fraction of query terms the top BM25 hit must cover):
+  - Lower values (`0.4`) favor `<0.5 ms` zero-network BM25 keyword matches.
+  - Higher values (`0.9`) force semantic cosine vector search.
 
+
+### Hook C: Mirroring Another System Into the Offline Store (Pull Source)
+- **No code:** add `HttpJsonSyncSource` to any GameObject and set `sourceId`, `url`, the headers and the field mapping (`documentTitle` gives a fixed citation name). To set it up from code, call `Configure(id, authority, interval)` on an inactive GameObject, set the fields, then activate it.
+- **Code:** subclass `KnowledgeSyncSourceComponent`, or implement `IKnowledgeSyncSource` and call `ragBridge.AddSyncSource(...)`.
+- Return `IsFullSnapshot = true` only when the result is the complete set. Return `NextCursor` for incremental pulls.
+- Set `Authority = Local` only for records the app owns.
+
+### Hook D: Backing Up App-Owned Records (Push Sink)
+- Write records with `ragBridge.UpsertLocalKnowledge(chunk, "notes")` and remove them with `DeleteLocalKnowledge`.
+- To push them somewhere, add `HttpJsonSyncSink` (restrict it with `sourceIds`), or implement `IKnowledgeSyncSink`.
+- Use `opId` server-side for idempotency.
+- With no sink, changes stay queued on the device and are pushed once a sink appears.
 
 ### Conversation and walkthrough behavior
 

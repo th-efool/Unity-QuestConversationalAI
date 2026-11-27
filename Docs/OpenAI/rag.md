@@ -36,6 +36,7 @@ A complete guide to integrating **Retrieval-Augmented Generation (RAG)** into Op
    - [Optimization for Meta Quest & Mobile XR](#optimization-for-meta-quest--mobile-xr)
    - [Security & API Key Management](#security--api-key-management)
    - [Troubleshooting & FAQ](#troubleshooting--faq)
+7. [Offline Knowledge Store & Sync (optional)](#7-offline-knowledge-store--sync-optional)
 
 ---
 
@@ -701,6 +702,118 @@ public class RagCitationHUD : MonoBehaviour
 
 #### Q: Supabase search returns an error: `function match_documents does not exist`.
 **A**: In Supabase Dashboard, open the SQL Editor and run the setup script provided in [Backend 2: Supabase pgvector](#backend-2-supabase-pgvector). Ensure the function parameter types match `vector(1536)`.
+
+
+---
+
+## 7. Offline Knowledge Store & Sync (optional)
+
+Every query the realtime model makes is answered from an **on-device store**, never by waiting on a remote database. The store is filled and kept fresh by small, swappable plugins. All of it is optional: with no plugins, the package behaves as before, mirroring the configured vector DB.
+
+```text
+                        ┌──────────── on device ────────────┐
+ Pull sources ─────────►│ OfflineKnowledgeStore (disk)      │──► RagLocalIndex (BM25 + cosine, <2 ms)
+ (vector DB, REST, scene)│  records · cursors · outbox       │        ▲
+                        │        ▲                 │        │        │ search_knowledge_base
+ App writes ───────────►│  UpsertLocal / DeleteLocal        │        │
+                        └───────────────────────────│───────┘   RagConversationBridge
+                                                     ▼
+                                           Push sinks (your backend)
+```
+
+### Who owns a record: `RagRecordAuthority`
+
+| Authority | Examples | Behaviour |
+| :--- | :--- | :--- |
+| `Remote` | Manuals, machine registry, specs | Mirrored. Each pull overwrites the local copy. A full snapshot deletes local records that are missing from it. |
+| `Local` | Technician notes, observations, readings captured on the device | The app's copy wins. Every change goes into a durable outbox and is pushed to sinks. A pull never overwrites a record whose change hasn't been pushed yet, and a full snapshot never deletes it, so offline work is never lost. |
+
+### What happens automatically
+
+- **Startup:** the store loads from `persistentDataPath/rag_store_<hash>.bin` in milliseconds, then runs a sync pass in the background. The configured vector DB is registered as the source `kb:<backend>:<hash>` through `BulkExportSyncSource`.
+- **Every `syncIntervalSeconds`** (default 300; each source can set its own interval):
+  1. Push the outbox.
+  2. Pull every source that is due.
+  3. Embed records that have no vector yet.
+  4. Rebuild the index on a worker thread and swap it in.
+  5. Save to disk.
+- **Failures** retry with backoff: 15 s, 30 s, 60 s and so on, capped at the interval. A failed pull leaves the store untouched.
+- **App pause and quit** flush the store to disk synchronously.
+- **Tenant isolation:** each corporation and factory gets its own store file. When the tenant changes, other tenants' files are deleted, except a file that still holds unsynced changes; it is kept until that tenant is active again.
+- **Prompt refresh:** `OnKnowledgeManifestReady` fires only when the document set actually changes, so the realtime `session.update` isn't resent on every sync.
+
+### RagConfig settings
+
+| Field | Default | Purpose |
+| :--- | :--- | :--- |
+| `enableBackgroundSync` | `true` | Turn this off to sync once at startup only (plus manual `SyncKnowledgeNowAsync`). |
+| `syncIntervalSeconds` | `300` | Default number of seconds between pulls of each source. |
+| `embedRecordsWithoutVectors` | `true` | Embeds REST, scene and local records on the device so semantic search covers them. Keyword search works without this. |
+| `warmUpEmbeddingsOnStart` | `true` | Primes the embeddings connection and caches the `warmupQueries`. |
+
+### Plug in your own data: no code
+
+To pull data, add an **HTTP JSON Knowledge Source** (`HttpJsonSyncSource`) to any GameObject:
+- Set `url`, the auth headers and `itemsPath`, then map fields: `idField`, `titleField`, and either `textTemplate` (e.g. `{name} ({assetCode}) is {status} at {location}`) or `textFields`.
+- Use `fullSnapshot` when every response contains the complete set.
+- For incremental pulls, set `updatedAtField` and `incrementalQueryParam` (sent as `?since=<max updatedAt>`), and optionally `deletedField` for soft deletes.
+
+To back up app-owned records, add an **HTTP JSON Knowledge Sink** (`HttpJsonSyncSink`). It POSTs this body:
+
+```json
+{ "items": [ { "opId": "…", "op": "upsert|delete", "sourceId": "notes", "id": "…", "changedAt": "ISO-8601",
+               "record": { "id": "…", "text": "…", "sourceName": "…", "corporationCode": "…", "factoryCode": "…",
+                           "machineName": "…", "tags": "…", "metadata": { } } } ] }
+```
+
+- **Accepting:** reply `2xx` to accept the whole batch, or return `{ "acceptedOpIds": [...], "rejectedOpIds": [...] }` to report per item.
+- **Rejecting:** a permanent `4xx` causes the sink to retry the batch one item at a time, so a single bad record can't block the others.
+- **Idempotency:** use `opId` to make writes idempotent, because an op can be delivered again after a timeout.
+
+`RagConversationBridge.discoverSceneSyncPlugins` (on by default) attaches every enabled source and sink component automatically, including ones enabled later.
+
+### Plug in your own data: code
+
+```csharp
+public sealed class TelemetrySource : KnowledgeSyncSourceComponent   // or implement IKnowledgeSyncSource
+{
+    public override async Task<KnowledgePullResult> PullAsync(KnowledgePullRequest req, CancellationToken ct)
+    {
+        var readings = await MyApi.GetLatestReadingsAsync(req.Cursor, ct);   // your call
+        var result = new KnowledgePullResult { NextCursor = readings.Cursor };
+        foreach (var r in readings.Items)
+            result.Upserts.Add(new DocumentChunk(r.Id, r.MachineId, "Live telemetry", 0,
+                $"{r.MachineName} {r.Sensor} reads {r.Value} {r.Unit} at {r.Time:t}", machineName: r.MachineName));
+        return result;   // set IsFullSnapshot = true if this is the complete set
+    }
+}
+
+// App-owned writes: searchable immediately, persisted offline, pushed to sinks when online.
+string id = ragBridge.UpsertLocalKnowledge(new DocumentChunk(null, "notes", "Field note", 0,
+    "Mechanical seal weeping at 4 bar after restart.", machineName: "ATR-DEMO-PUMP-001"), sourceId: "notes");
+ragBridge.DeleteLocalKnowledge(id, "notes");
+
+// Code-only plugins (no MonoBehaviour), manual sync and status:
+ragBridge.AddSyncSource(new BulkExportSyncSource("kb:archive", myOtherProvider, pullIntervalSeconds: 3600));
+ragBridge.AddSyncSink(mySink);
+await ragBridge.SyncKnowledgeNowAsync();
+ragBridge.LocalCache.OnSyncCompleted += report => Debug.Log(report);   // pulled/pushed/pending/embedded
+```
+
+### Multi-tenant rule and Qdrant strict mode
+
+- **Untagged means shared.** A chunk with no `corporation_code` or `factory_code` is visible to every tenant at that level. A tagged chunk is visible only to its own tenant. Every backend applies this rule: the local index, Qdrant, Pinecone and Supabase.
+- **Qdrant clusters in strict mode** reject filters on fields that have no payload index. When that happens, the provider falls back to filtering on the client automatically. Ingesting through the Knowledge Base window creates keyword indexes on `corporation_code` and `factory_code`, which brings filtering back to the server.
+- **Configuring plugins from code:** create an inactive GameObject, add the component, call `Configure(id, authority, intervalSeconds)` (or `Configure(sinkId, sourceIds...)` for a sink), set its fields, then activate it.
+
+### Contracts at a glance
+
+| Type | Role |
+| :--- | :--- |
+| `IKnowledgeSyncSource` / `KnowledgeSyncSourceComponent` | `PullAsync(request) → KnowledgePullResult` with `Upserts`, `DeletedIds`, `IsFullSnapshot`, `NextCursor` and `Error`. It must not throw on network errors. |
+| `IKnowledgeSyncSink` / `KnowledgeSyncSinkComponent` | `Accepts(sourceId)` and `PushAsync(items) → KnowledgePushResult` with `AcceptedOpIds`, `RejectedOpIds` and `Error`. |
+| `OfflineKnowledgeStore` | A thread-safe store with no Unity dependency. It holds records, cursors and the outbox, writes the binary file atomically, and supports `PurgeSource`. |
+| `RagLocalCache` | Orchestrates scheduling, backoff, embedding, index swaps and persistence, and also handles search. The bridge drives it through `Tick()`. |
 
 ---
 

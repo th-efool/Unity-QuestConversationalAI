@@ -30,7 +30,7 @@ namespace OpenAI.RAG
         /// <param name="minScore">Minimum similarity score threshold (0.0 to 1.0).</param>
         /// <param name="apiKeyOverride">Optional backend API key override.</param>
         /// <returns>Ranked search results and error description if failed.</returns>
-        Task<(List<RagSearchResult> results, string error)> QueryAsync(float[] queryEmbedding, int topK, float minScore, string apiKeyOverride = null);
+        Task<(List<RagSearchResult> results, string error)> QueryAsync(float[] queryEmbedding, int topK, float minScore, string apiKeyOverride = null, RagTenantFilter filter = null);
 
         /// <summary>
         /// Deletes all indexed chunks from the collection or table.

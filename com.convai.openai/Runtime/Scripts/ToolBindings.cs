@@ -72,16 +72,43 @@ namespace OpenAI
 				{
 					try
 					{
+						if (owner == null) // destroyed target (Unity fake-null)
+							return new JObject { ["ok"] = false, ["error"] = $"Tool target for '{name}' was destroyed." };
+
 						var res = found.Invoke(owner, new object[] { args ?? new JObject() });
 						if (res is Task<JObject> tj) return await tj;
-						if (res is JObject jo) return jo;
-						return new JObject();
+						if (res is Task task)
+						{
+							// Await any Task/Task<T> so the result is sent only after the work completes.
+							await task;
+							var resultProp = task.GetType().GetProperty("Result");
+							var value = resultProp != null && resultProp.PropertyType.Name != "VoidTaskResult"
+								? resultProp.GetValue(task)
+								: null;
+							return ToJObject(value);
+						}
+						return ToJObject(res);
 					}
 					catch (Exception ex)
 					{
-						return new JObject { ["ok"] = false, ["error"] = ex.Message };
+						var root = ex is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : ex;
+						return new JObject { ["ok"] = false, ["error"] = root.Message };
 					}
 				}, spec);
+			}
+		}
+
+		private static JObject ToJObject(object value)
+		{
+			switch (value)
+			{
+				case null: return new JObject();
+				case JObject jo: return jo;
+				case JToken jt: return new JObject { ["result"] = jt };
+				case string s: return new JObject { ["result"] = s };
+				default:
+					var token = JToken.FromObject(value);
+					return token as JObject ?? new JObject { ["result"] = token };
 			}
 		}
 	}

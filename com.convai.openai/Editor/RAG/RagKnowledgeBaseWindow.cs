@@ -42,6 +42,11 @@ namespace OpenAI.RAG.Editor
         private Vector2 _stagedFilesScroll;
         private readonly List<string> _stagedFiles = new List<string>();
         private bool _isIngesting;
+        private string _corpCodeInput;
+        private string _factoryCodeInput;
+        private string _machineNameInput = "";
+        private string _tagsInput = "";
+        private string _summaryInput = "";
 
         // Tab 2: Query Tester State
         private Vector2 _testerScroll;
@@ -265,7 +270,7 @@ namespace OpenAI.RAG.Editor
                 {
                     string adminKeyPref = $"ConvAI_RAG_AdminKey_{activeConfig.name}";
                     string adminKey = EditorPrefs.GetString(adminKeyPref, null);
-                    string effectiveKey = !string.IsNullOrEmpty(adminKey) ? adminKey : activeConfig.runtimeApiKey;
+                    string effectiveKey = !string.IsNullOrEmpty(adminKey) ? adminKey : activeConfig.GetEffectiveBackendApiKey();
                     RunTestConnectionAsync(effectiveKey);
                 }
                 EditorGUI.EndDisabledGroup();
@@ -275,13 +280,13 @@ namespace OpenAI.RAG.Editor
                     if (GUILayout.Button("Copy Supabase SQL Setup", GUILayout.Height(30), GUILayout.Width(190)))
                     {
                         string sql = SupabaseVectorProvider.GetSqlSetupScript(
-                            activeConfig.collectionOrTableName,
-                            activeConfig.supabaseRpcFunctionName,
+                            activeConfig.GetEffectiveCollectionOrTable(),
+                            activeConfig.GetEffectiveRpcFunction(),
                             activeConfig.dimensions);
                         GUIUtility.systemCopyBuffer = sql;
                         EditorUtility.DisplayDialog(
                             "Supabase SQL Copied",
-                            $"PostgreSQL pgvector schema SQL has been copied to clipboard for table '{activeConfig.collectionOrTableName}'.\n\nPaste into Supabase SQL Editor and execute.",
+                            $"PostgreSQL pgvector schema SQL has been copied to clipboard for table '{activeConfig.GetEffectiveCollectionOrTable()}'.\n\nPaste into Supabase SQL Editor and execute.",
                             "OK");
                     }
                 }
@@ -346,20 +351,61 @@ namespace OpenAI.RAG.Editor
 
         private void DrawRemoteBackendSettings()
         {
-            activeConfig.databaseUri = EditorGUILayout.TextField("Database REST URI", activeConfig.databaseUri);
+            // Display and edit the same effective values the providers resolve (per-backend profile fields
+            // take precedence over the generic fields), writing both so they never diverge.
+            EditorGUI.BeginChangeCheck();
+            string uri = EditorGUILayout.TextField("Database REST URI", activeConfig.GetEffectiveDatabaseUri());
+            if (EditorGUI.EndChangeCheck())
+            {
+                activeConfig.databaseUri = uri;
+                switch (activeConfig.backendType)
+                {
+                    case VectorBackendType.Qdrant: activeConfig.qdrantUrl = uri; break;
+                    case VectorBackendType.Pinecone: activeConfig.pineconeIndexHost = uri; break;
+                    case VectorBackendType.SupabasePgVector: activeConfig.supabaseUrl = uri; break;
+                }
+            }
 
             string collectionLabel = activeConfig.backendType == VectorBackendType.SupabasePgVector
                 ? "Table Name"
                 : (activeConfig.backendType == VectorBackendType.Pinecone ? "Index Namespace" : "Collection Name");
 
-            activeConfig.collectionOrTableName = EditorGUILayout.TextField(collectionLabel, activeConfig.collectionOrTableName);
+            EditorGUI.BeginChangeCheck();
+            string collection = EditorGUILayout.TextField(collectionLabel, activeConfig.GetEffectiveCollectionOrTable());
+            if (EditorGUI.EndChangeCheck())
+            {
+                activeConfig.collectionOrTableName = collection;
+                switch (activeConfig.backendType)
+                {
+                    case VectorBackendType.Qdrant: activeConfig.qdrantCollection = collection; break;
+                    case VectorBackendType.Pinecone: activeConfig.pineconeNamespace = collection; break;
+                    case VectorBackendType.SupabasePgVector: activeConfig.supabaseTable = collection; break;
+                }
+            }
 
             if (activeConfig.backendType == VectorBackendType.SupabasePgVector)
             {
-                activeConfig.supabaseRpcFunctionName = EditorGUILayout.TextField("RPC Match Function Name", activeConfig.supabaseRpcFunctionName);
+                EditorGUI.BeginChangeCheck();
+                string rpc = EditorGUILayout.TextField("RPC Match Function Name", activeConfig.GetEffectiveRpcFunction());
+                if (EditorGUI.EndChangeCheck())
+                {
+                    activeConfig.supabaseRpcFunctionName = rpc;
+                    activeConfig.supabaseRpcFunction = rpc;
+                }
             }
 
-            activeConfig.runtimeApiKey = EditorGUILayout.PasswordField("Runtime Query API Key (Read-Only)", activeConfig.runtimeApiKey);
+            EditorGUI.BeginChangeCheck();
+            string runtimeKey = EditorGUILayout.PasswordField("Runtime Query API Key (Read-Only)", activeConfig.GetEffectiveBackendApiKey());
+            if (EditorGUI.EndChangeCheck())
+            {
+                activeConfig.runtimeApiKey = runtimeKey;
+                switch (activeConfig.backendType)
+                {
+                    case VectorBackendType.Qdrant: activeConfig.qdrantApiKey = runtimeKey; break;
+                    case VectorBackendType.Pinecone: activeConfig.pineconeApiKey = runtimeKey; break;
+                    case VectorBackendType.SupabasePgVector: activeConfig.supabaseApiKey = runtimeKey; break;
+                }
+            }
 
             // Editor-Only Admin Key (stored in EditorPrefs)
             string adminKeyPref = $"ConvAI_RAG_AdminKey_{activeConfig.name}";
@@ -472,6 +518,25 @@ namespace OpenAI.RAG.Editor
             EditorGUILayout.Space(8);
 
             // Ingestion Parameters Preview
+            if (_corpCodeInput == null) _corpCodeInput = activeConfig.GetEffectiveCorporationCode();
+            if (_factoryCodeInput == null) _factoryCodeInput = activeConfig.GetEffectiveFactoryCode();
+
+            using (new EditorGUILayout.VerticalScope(GUI.skin.box))
+            {
+                EditorGUILayout.LabelField("Tenant & Document Metadata (Tagged onto every uploaded chunk)", EditorStyles.miniBoldLabel);
+                _corpCodeInput = EditorGUILayout.TextField("Corporation Code", _corpCodeInput ?? string.Empty).Trim().ToUpperInvariant();
+                _factoryCodeInput = EditorGUILayout.TextField("Factory Code *", _factoryCodeInput ?? string.Empty).Trim().ToUpperInvariant();
+                if (string.IsNullOrWhiteSpace(_factoryCodeInput))
+                {
+                    EditorGUILayout.HelpBox("Factory Code is mandatory before uploading documents so workers only pull manuals for their active factory.", MessageType.Warning);
+                }
+                _machineNameInput = EditorGUILayout.TextField("Machine Name (Recommended)", _machineNameInput ?? string.Empty);
+                _tagsInput = EditorGUILayout.TextField("Tags (comma-separated)", _tagsInput ?? string.Empty);
+                _summaryInput = EditorGUILayout.TextField("Doc Summary (optional)", _summaryInput ?? string.Empty);
+            }
+
+            EditorGUILayout.Space(6);
+
             using (new EditorGUILayout.VerticalScope(GUI.skin.box))
             {
                 EditorGUILayout.LabelField("Chunking Parameters (Configured in RagConfig)", EditorStyles.miniBoldLabel);
@@ -487,9 +552,10 @@ namespace OpenAI.RAG.Editor
             EditorGUILayout.Space(10);
 
             // Main Ingestion Action Buttons
+            bool missingFactory = string.IsNullOrWhiteSpace(_factoryCodeInput);
             using (new EditorGUILayout.HorizontalScope())
             {
-                EditorGUI.BeginDisabledGroup(_stagedFiles.Count == 0 || _isIngesting);
+                EditorGUI.BeginDisabledGroup(_stagedFiles.Count == 0 || _isIngesting || missingFactory);
                 GUI.backgroundColor = new Color(0.2f, 0.75f, 0.35f, 1f);
                 if (GUILayout.Button(
                     _isIngesting ? "Ingesting Documents..." : $"Ingest & Upload Staged Documents ({_stagedFiles.Count})",
@@ -642,13 +708,28 @@ namespace OpenAI.RAG.Editor
             _isIngesting = true;
             string adminKeyPref = $"ConvAI_RAG_AdminKey_{activeConfig.name}";
             string adminKey = EditorPrefs.GetString(adminKeyPref, null);
-            string effectiveAdminKey = !string.IsNullOrEmpty(adminKey) ? adminKey : activeConfig.runtimeApiKey;
+            string effectiveAdminKey = !string.IsNullOrEmpty(adminKey) ? adminKey : activeConfig.GetEffectiveBackendApiKey();
 
             try
             {
+                string factoryVal = !string.IsNullOrWhiteSpace(_factoryCodeInput) ? _factoryCodeInput.Trim().ToUpperInvariant() : activeConfig.GetEffectiveFactoryCode();
+                if (string.IsNullOrWhiteSpace(factoryVal))
+                {
+                    EditorUtility.DisplayDialog("Factory Required", "Factory Code is mandatory before ingesting documents.", "OK");
+                    return;
+                }
+                var ingestionMeta = new RagIngestionMetadata
+                {
+                    corporationCode = string.IsNullOrWhiteSpace(_corpCodeInput) ? activeConfig.GetEffectiveCorporationCode() : _corpCodeInput,
+                    factoryCode = factoryVal,
+                    machineName = _machineNameInput?.Trim() ?? string.Empty,
+                    tags = _tagsInput,
+                    documentSummary = _summaryInput
+                };
                 var (filesProcessed, chunksUploaded, error) = await RagIngestionPipeline.IngestFilesAsync(
                     activeConfig,
                     _stagedFiles.ToArray(),
+                    ingestionMeta,
                     effectiveAdminKey,
                     (progress, status) =>
                     {
@@ -690,7 +771,7 @@ namespace OpenAI.RAG.Editor
         {
             string targetName = activeConfig.backendType == VectorBackendType.LocalBakedAsset
                 ? (activeConfig.localDatabase != null ? activeConfig.localDatabase.name : "Local DB")
-                : activeConfig.collectionOrTableName;
+                : activeConfig.GetEffectiveCollectionOrTable();
 
             bool confirm = EditorUtility.DisplayDialog(
                 "Clear Vector Store Confirmation",
@@ -702,7 +783,7 @@ namespace OpenAI.RAG.Editor
 
             string adminKeyPref = $"ConvAI_RAG_AdminKey_{activeConfig.name}";
             string adminKey = EditorPrefs.GetString(adminKeyPref, null);
-            string effectiveAdminKey = !string.IsNullOrEmpty(adminKey) ? adminKey : activeConfig.runtimeApiKey;
+            string effectiveAdminKey = !string.IsNullOrEmpty(adminKey) ? adminKey : activeConfig.GetEffectiveBackendApiKey();
 
             try
             {
@@ -882,7 +963,7 @@ namespace OpenAI.RAG.Editor
 
                 string adminKeyPref = $"ConvAI_RAG_AdminKey_{activeConfig.name}";
                 string adminKey = EditorPrefs.GetString(adminKeyPref, null);
-                string effectiveKey = !string.IsNullOrEmpty(adminKey) ? adminKey : activeConfig.runtimeApiKey;
+                string effectiveKey = !string.IsNullOrEmpty(adminKey) ? adminKey : activeConfig.GetEffectiveBackendApiKey();
 
                 var provider = VectorProviderFactory.Create(activeConfig);
                 var (results, queryError) = await provider.QueryAsync(

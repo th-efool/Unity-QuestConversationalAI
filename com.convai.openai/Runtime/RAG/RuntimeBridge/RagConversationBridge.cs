@@ -33,6 +33,16 @@ namespace OpenAI.RAG
         [Tooltip("Whether to automatically register the tool or subscribe proactive injection during Awake().")]
         public bool registerOnAwake = true;
 
+        [Header("Offline Store Sync Plugins (optional)")]
+        [Tooltip("Automatically attach every enabled KnowledgeSyncSourceComponent / KnowledgeSyncSinkComponent in the scene (including ones enabled later).")]
+        public bool discoverSceneSyncPlugins = true;
+
+        [Tooltip("Extra pull sources to attach explicitly (useful when discovery is off).")]
+        public List<KnowledgeSyncSourceComponent> syncSources = new List<KnowledgeSyncSourceComponent>();
+
+        [Tooltip("Extra push sinks to attach explicitly (useful when discovery is off).")]
+        public List<KnowledgeSyncSinkComponent> syncSinks = new List<KnowledgeSyncSinkComponent>();
+
         [Header("Events")]
         [Tooltip("Fired when a RAG search query starts, passing the search query string.")]
         public UnityEvent<string> onRagQueryStarted = new UnityEvent<string>();
@@ -51,11 +61,21 @@ namespace OpenAI.RAG
         private IVectorStoreProvider _provider;
         private RagLocalCache _cache;
 
+        public event Action<IReadOnlyList<RagDocumentManifestEntry>> OnKnowledgeManifestReady;
+
         /// <summary>
         /// Instant in-memory retrieval cache. Null until Register() runs or when the backend cannot be mirrored.
         /// </summary>
         public RagLocalCache LocalCache => _cache;
+
+        public IReadOnlyList<RagDocumentManifestEntry> GetKnowledgeManifest()
+        {
+            return _cache != null ? _cache.GetDocumentManifest() : (IReadOnlyList<RagDocumentManifestEntry>)Array.Empty<RagDocumentManifestEntry>();
+        }
         private bool _isRegistered;
+        private string _registeredToolName;
+        private readonly List<IKnowledgeSyncSource> _pendingSources = new List<IKnowledgeSyncSource>();
+        private readonly List<IKnowledgeSyncSink> _pendingSinks = new List<IKnowledgeSyncSink>();
         private string _lastUserTranscript = string.Empty;
         private Coroutine _proactiveDebounceCoroutine;
 
@@ -100,9 +120,26 @@ namespace OpenAI.RAG
             }
         }
 
+        private void Update()
+        {
+            _cache?.Tick();
+        }
+
+        private void OnApplicationPause(bool paused)
+        {
+            // Mobile/Quest apps can be killed while paused: make sure unsynced local work is on disk.
+            if (paused) _cache?.FlushToDisk();
+        }
+
+        private void OnApplicationQuit()
+        {
+            _cache?.FlushToDisk();
+        }
+
         private void OnDestroy()
         {
             Unregister();
+            DisposeCache();
         }
 
         #endregion
@@ -185,20 +222,26 @@ namespace OpenAI.RAG
                 _proactiveDebounceCoroutine = null;
             }
 
+            if (!string.IsNullOrEmpty(_registeredToolName))
+            {
+                AgentToolRegistry.Unregister(_registeredToolName);
+                _registeredToolName = null;
+            }
+
             _isRegistered = false;
         }
 
         /// <summary>
-        /// Forces re-initialization of the embedding client and vector provider from the current <see cref="ragConfig"/>.
-        /// Useful if configuration settings or credentials were modified at runtime.
+        /// Forces re-initialization of the embedding client, vector provider and offline store from the current
+        /// <see cref="ragConfig"/>. Useful if configuration, credentials or the active tenant changed at runtime.
         /// </summary>
         public void RefreshProvider()
         {
+            DisposeCache();
             if (ragConfig != null)
             {
                 _embeddingClient = new OpenAIEmbeddingClient(ragConfig);
                 _provider = VectorProviderFactory.Create(ragConfig);
-                _cache = null;
                 if (_isRegistered) StartLocalCache();
             }
             else
@@ -206,6 +249,80 @@ namespace OpenAI.RAG
                 _embeddingClient = null;
                 _provider = null;
             }
+        }
+
+        /// <summary>
+        /// Stores a record the app owns (field note, observation, reading). Searchable immediately, persisted
+        /// offline, embedded when online, and pushed to every registered sink that accepts <paramref name="sourceId"/>.
+        /// Returns the record id, or null when the local store is disabled.
+        /// </summary>
+        public string UpsertLocalKnowledge(DocumentChunk chunk, string sourceId = RagLocalCache.DefaultLocalSourceId)
+        {
+            if (_cache == null)
+            {
+                Debug.LogWarning("[OpenAI.RAG] UpsertLocalKnowledge ignored: enableLocalCache is off or the bridge is not registered.");
+                return null;
+            }
+            return _cache.UpsertLocal(chunk, sourceId);
+        }
+
+        /// <summary>Deletes an app-owned record (and pushes the delete to sinks).</summary>
+        public bool DeleteLocalKnowledge(string id, string sourceId = RagLocalCache.DefaultLocalSourceId)
+        {
+            return _cache != null && _cache.DeleteLocal(id, sourceId);
+        }
+
+        /// <summary>Pulls every source and pushes pending local changes now.</summary>
+        public Task SyncKnowledgeNowAsync(bool fullResync = false)
+        {
+            return _cache != null ? _cache.SyncNowAsync(fullResync) : Task.CompletedTask;
+        }
+
+        /// <summary>Attaches a code-defined pull source (no MonoBehaviour needed).</summary>
+        public void AddSyncSource(IKnowledgeSyncSource source)
+        {
+            if (source == null) return;
+            if (!_pendingSources.Contains(source)) _pendingSources.Add(source);
+            _cache?.AddSource(source);
+        }
+
+        /// <summary>Attaches a code-defined push sink (no MonoBehaviour needed).</summary>
+        public void AddSyncSink(IKnowledgeSyncSink sink)
+        {
+            if (sink == null) return;
+            if (!_pendingSinks.Contains(sink)) _pendingSinks.Add(sink);
+            _cache?.AddSink(sink);
+        }
+
+        private void DisposeCache()
+        {
+            KnowledgeSyncPlugins.Added -= HandlePluginAdded;
+            KnowledgeSyncPlugins.Removed -= HandlePluginRemoved;
+            if (_cache != null)
+            {
+                _cache.OnManifestChanged -= RaiseManifestReady;
+                _cache.Dispose();
+                _cache = null;
+            }
+        }
+
+        private void RaiseManifestReady()
+        {
+            OnKnowledgeManifestReady?.Invoke(GetKnowledgeManifest());
+        }
+
+        private void HandlePluginAdded(object plugin)
+        {
+            if (_cache == null) return;
+            if (plugin is IKnowledgeSyncSource s) _cache.AddSource(s);
+            if (plugin is IKnowledgeSyncSink k) _cache.AddSink(k);
+        }
+
+        private void HandlePluginRemoved(object plugin)
+        {
+            if (_cache == null) return;
+            if (plugin is IKnowledgeSyncSource s && !_pendingSources.Contains(s)) _cache.RemoveSource(s);
+            if (plugin is IKnowledgeSyncSink k && !_pendingSinks.Contains(k)) _cache.RemoveSink(k);
         }
 
         private void EnsureInitialized()
@@ -258,6 +375,7 @@ namespace OpenAI.RAG
             };
 
             AgentToolRegistry.Register(toolName, HandleAgentToolCallAsync, toolSpec);
+            _registeredToolName = toolName;
             Debug.Log($"[OpenAI.RAG] Registered agentic RAG tool '{toolName}' into AgentToolRegistry.");
         }
 
@@ -312,19 +430,33 @@ namespace OpenAI.RAG
             EnsureInitialized();
             if (!(_provider is IBulkExportProvider))
             {
-                Debug.Log($"[OpenAI.RAG] Local cache is not available for backend {ragConfig.backendType}; using live remote search.");
-                return;
+                Debug.Log($"[OpenAI.RAG] Backend {ragConfig.backendType} cannot be mirrored; it is queried live while other sources stay offline.");
             }
 
             var cache = new RagLocalCache(ragConfig);
+            cache.OnManifestChanged += RaiseManifestReady;
             _cache = cache;
+
+            foreach (var s in _pendingSources) cache.AddSource(s);
+            foreach (var k in _pendingSinks) cache.AddSink(k);
+            if (syncSources != null) foreach (var s in syncSources) if (s != null) cache.AddSource(s);
+            if (syncSinks != null) foreach (var k in syncSinks) if (k != null) cache.AddSink(k);
+            if (discoverSceneSyncPlugins)
+            {
+                foreach (var p in KnowledgeSyncPlugins.All) HandlePluginAdded(p);
+                KnowledgeSyncPlugins.Added -= HandlePluginAdded;
+                KnowledgeSyncPlugins.Removed -= HandlePluginRemoved;
+                KnowledgeSyncPlugins.Added += HandlePluginAdded;
+                KnowledgeSyncPlugins.Removed += HandlePluginRemoved;
+            }
+
             try
             {
                 await cache.InitializeAsync(_provider, _embeddingClient);
             }
             catch (Exception ex)
             {
-                Debug.LogWarning($"[OpenAI.RAG] Local cache initialisation failed; using live remote search. {ex.Message}");
+                Debug.LogWarning($"[OpenAI.RAG] Offline knowledge store initialisation failed; using live remote search. {ex.Message}");
             }
         }
 
@@ -341,7 +473,8 @@ namespace OpenAI.RAG
                 var c = r.chunk;
                 string text = c != null && c.text != null ? c.text.Trim() : string.Empty;
                 if (text.Length > maxChars) text = text.Substring(0, maxChars).TrimEnd() + "...";
-                var copy = new DocumentChunk(c?.id, c?.documentId, c?.sourceName, c != null ? c.chunkIndex : 0, text, null, c?.metadataJson);
+                var copy = new DocumentChunk(c?.id, c?.documentId, c?.sourceName, c != null ? c.chunkIndex : 0, text, null, c?.metadataJson,
+                    c?.corporationCode, c?.factoryCode, c?.tags, c?.documentSummary, c?.machineName);
                 limited.Add(new RagSearchResult(copy, r.score));
             }
             return limited;
@@ -399,6 +532,7 @@ namespace OpenAI.RAG
             try
             {
                 var results = await SearchAsync(query);
+                if (this == null) return; // destroyed while the search was in flight
                 if (results != null && results.Count > 0)
                 {
                     string context = FormatContext(results);
@@ -448,7 +582,9 @@ namespace OpenAI.RAG
             {
                 var cacheTimer = System.Diagnostics.Stopwatch.StartNew();
                 var (cachedResults, cacheMode) = await _cache.SearchAsync(query, ragConfig.topK, ragConfig.similarityThreshold, _embeddingClient);
-                if (cachedResults != null)
+                // An empty local answer is only authoritative when the vector DB itself is mirrored;
+                // otherwise fall through to the live provider.
+                if (cachedResults != null && (cachedResults.Count > 0 || _cache.MirrorsKnowledgeBase))
                 {
                     Debug.Log($"[Latency] RAG '{query}' -> {cachedResults.Count} chunk(s) via local cache ({cacheMode}) in {cacheTimer.ElapsedMilliseconds} ms");
                     onRagResultsReceived?.Invoke(cachedResults);
@@ -482,7 +618,9 @@ namespace OpenAI.RAG
             var (results, queryErr) = await _provider.QueryAsync(
                 embedding,
                 ragConfig.topK,
-                ragConfig.similarityThreshold
+                ragConfig.similarityThreshold,
+                null,
+                ragConfig.GetEffectiveTenantFilter()
             );
 
             if (!string.IsNullOrEmpty(queryErr))

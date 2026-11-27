@@ -58,6 +58,7 @@ namespace OpenAI
         public UnityEvent<bool>   onAgentSpeaking;
         public UnityEvent<string> onConnectionState;
         public UnityEvent<string> onKnowledgeStatus;
+        public event Action<string, string, string, string> ToolCallCompleted;
 
         #endregion
 
@@ -90,6 +91,11 @@ namespace OpenAI
         private bool _isDirectOpenAIFallback;
         private int _relayFailures = 0;
         private ArtureRelaySettings _activeSettings;
+        private string _activeResponseId;
+        private readonly HashSet<string> _cancelledResponseIds = new ();
+        private bool _hasReceivedAssistantAudio;
+        /// <summary>True once an assistant audio delta arrived on the current connection (voice can no longer change).</summary>
+        public bool HasReceivedAssistantAudio => _hasReceivedAssistantAudio;
         public string WorkerName { get; private set; } = "Unassigned";
         public string KnowledgeStatus { get; private set; } = "idle";
         public string KnowledgeSourcesSummary { get; private set; } = string.Empty;
@@ -102,6 +108,12 @@ public bool IsSessionReady => _sessionReady;
         public OpenAIConfig Config => config;
         public bool IsAgentSpeaking => _agentCurrentlySpeaking;
         public bool IsResponseActive => _responseActive;
+
+        /// <summary>True while at least one client tool call is executing (its output not sent yet).</summary>
+        public bool HasToolsInFlight => _toolsInFlight > 0;
+
+        /// <summary>Raised on the main thread each time a realtime session becomes ready (first connect and every reconnect).</summary>
+        public event Action SessionReady;
         public bool IsMicrophoneMuted { get; private set; }
 
         #endregion
@@ -112,6 +124,16 @@ public bool IsSessionReady => _sessionReady;
         {
             PrewarmCloudRelay();
             EnsureRagBridge();
+            EnsureTranscriptUploader();
+        }
+
+        private void EnsureTranscriptUploader()
+        {
+            if (config == null || string.IsNullOrWhiteSpace(config.websiteApiBaseUrl)) return;
+            if (GetComponent<ConversationTranscriptUploader>() == null)
+            {
+                gameObject.AddComponent<ConversationTranscriptUploader>();
+            }
         }
 
         private void EnsureRagBridge()
@@ -187,6 +209,16 @@ public bool IsSessionReady => _sessionReady;
             TryContinueAfterTools();
             if (!_shuttingDown && !_starting && _ws == null && Time.realtimeSinceStartupAsDouble >= _reconnectAt)
                 StartAgent();
+        }
+
+        private void OnEnable()
+        {
+            // Re-enabling after a disable-triggered Shutdown resumes the agent via Update's reconnect path.
+            if (_shuttingDown && _ws == null)
+            {
+                _shuttingDown = false;
+                _reconnectAt = 0;
+            }
         }
 
         private async void OnDisable()         => await Shutdown();
@@ -315,6 +347,72 @@ public bool IsSessionReady => _sessionReady;
             _ = _ws.SendText(item.ToString(Formatting.None));
         }
 
+        /// <summary>
+        /// Adds an image (data URL) to the conversation as a user message without requesting a response.
+        /// Call it inside a tool handler to make the image available before the tool output is returned.
+        /// Returns false when no session is ready.
+        /// </summary>
+        public async Task<bool> SendUserImageAsync(string dataUrl, bool highDetail = true)
+        {
+            if (string.IsNullOrWhiteSpace(dataUrl) || _ws == null || _ws.State != WebSocketState.Open || !_sessionReady) return false;
+            var item = new JObject
+            {
+                ["type"] = "conversation.item.create",
+                ["item"] = new JObject
+                {
+                    ["type"] = "message",
+                    ["role"] = "user",
+                    ["content"] = new JArray
+                    {
+                        new JObject
+                        {
+                            ["type"] = "input_image",
+                            ["image_url"] = dataUrl,
+                            ["detail"] = highDetail ? "high" : "low"
+                        }
+                    }
+                }
+            };
+            await _ws.SendText(item.ToString(Formatting.None));
+            return true;
+        }
+
+        /// <summary>
+        /// Adds an app-generated context note to the conversation. With <paramref name="requestResponse"/> the model
+        /// answers it (e.g. narrates the next procedure step); with <paramref name="interruptSpeech"/> current assistant
+        /// speech is cancelled first. Do not call while tools are in flight (see <see cref="HasToolsInFlight"/>).
+        /// Returns false when no session is ready.
+        /// </summary>
+        public async Task<bool> SendContextAsync(string text, bool requestResponse, bool interruptSpeech)
+        {
+            if (string.IsNullOrWhiteSpace(text) || _ws == null || _ws.State != WebSocketState.Open || !_sessionReady) return false;
+            if (requestResponse && interruptSpeech && (_agentCurrentlySpeaking || _responseActive || _responseCreateSent))
+            {
+                TryCancelAssistantResponse();
+                _responseActive = false;
+                _responseCreateSent = false;
+            }
+
+            var item = new JObject
+            {
+                ["type"] = "conversation.item.create",
+                ["item"] = new JObject
+                {
+                    ["type"] = "message",
+                    ["role"] = "user",
+                    ["content"] = new JArray { new JObject { ["type"] = "input_text", ["text"] = text.Trim() } }
+                }
+            };
+            await _ws.SendText(item.ToString(Formatting.None));
+
+            if (requestResponse)
+            {
+                _lastCreateSentTime = 0;
+                SendResponseCreate();
+            }
+            return true;
+        }
+
         public void SetMicrophoneMuted(bool muted)
         {
             IsMicrophoneMuted = muted;
@@ -420,12 +518,23 @@ public bool IsSessionReady => _sessionReady;
                 if (audioPlayer != null) audioPlayer.StopImmediately();
                 StopThinkingSfx(true);
 
-                if (_ws != null)
+                // Detach first so OnClose ignores this socket (no relay-failure count) and StartAgent
+                // is never blocked by a socket whose Close() threw.
+                var ws = _ws;
+                _ws = null;
+                if (ws != null)
                 {
-                    if (_ws.State == WebSocketState.Open && !IsDirectMode)
-                        await _ws.SendText("{\"type\":\"arture.session.end\"}");
-                    await _ws.Close();
-                    _ws = null;
+                    if (ws.State == WebSocketState.Open)
+                    {
+                        if (!IsDirectMode)
+                            await ws.SendText("{\"type\":\"arture.session.end\"}");
+                        await ws.Close();
+                    }
+                    else
+                    {
+                        // Still connecting: Close() is a no-op, so cancel to avoid an orphaned live socket.
+                        ws.CancelConnection();
+                    }
                 }
             }
             catch (Exception ex)
@@ -450,7 +559,21 @@ public bool IsSessionReady => _sessionReady;
                 return;
             }
 
-            switch (baseEvt?.Type)
+            // DispatchMessageQueue has already cleared its list: an exception here would drop every
+            // remaining event of this frame (e.g. response.done), so isolate each event.
+            try
+            {
+                RouteSocketEvent(baseEvt?.Type, text);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[OpenAI] Handler for '{baseEvt?.Type}' failed: {ex}");
+            }
+        }
+
+        private void RouteSocketEvent(string eventType, string text)
+        {
+            switch (eventType)
             {
                 case "arture.knowledge":
                     var knowledge = JObject.Parse(text);
@@ -521,7 +644,7 @@ public bool IsSessionReady => _sessionReady;
                     break;
 
                 case "response.created":
-                    HandleResponseCreated();
+                    HandleResponseCreated(text);
                     break;
 
                 case "response.done":
@@ -564,8 +687,8 @@ public bool IsSessionReady => _sessionReady;
                     break;
 
                 default:
-                    if (_unhandledEventTypes.Add(baseEvt?.Type ?? "(null)"))
-                        Debug.Log($"[OpenAI] Unhandled event type (logged once): {baseEvt?.Type}");
+                    if (_unhandledEventTypes.Add(eventType ?? "(null)"))
+                        Debug.Log($"[OpenAI] Unhandled event type (logged once): {eventType}");
                     break;
             }
         }
@@ -680,10 +803,18 @@ public bool IsSessionReady => _sessionReady;
             _toolContinuationPending = false;
             if (_ws == null || _ws.State != WebSocketState.Open) return;
 
-            var cancel = new JObject { ["type"] = "response.cancel" };
-            _ = _ws.SendText(cancel.ToString(Formatting.None));
+            // Late deltas of the cancelled response must not be played or re-gate the mic.
+            if (!string.IsNullOrEmpty(_activeResponseId))
+                _cancelledResponseIds.Add(_activeResponseId);
 
-            audioPlayer.StopImmediately();
+            // Only cancel when a response exists; otherwise the server replies response_cancel_not_active.
+            if (_responseActive || _responseCreateSent)
+            {
+                var cancel = new JObject { ["type"] = "response.cancel" };
+                _ = _ws.SendText(cancel.ToString(Formatting.None));
+            }
+
+            if (audioPlayer != null) audioPlayer.StopImmediately();
             StopThinkingSfx(true);
 
             if (_agentCurrentlySpeaking)
@@ -776,6 +907,14 @@ public bool IsSessionReady => _sessionReady;
                 else outputStr = JsonConvert.SerializeObject(resultAny, Formatting.None);
 
                 await SendToolOutputAndContinue(callId, outputStr, sourceSocket, generation);
+                try
+                {
+                    ToolCallCompleted?.Invoke(callId, toolName, args.ToString(Formatting.None), outputStr);
+                }
+                catch (Exception hookEx)
+                {
+                    Debug.LogWarning($"[OpenAI] ToolCallCompleted listener exception: {hookEx.Message}");
+                }
             }
             catch (Exception ex)
             {
@@ -939,7 +1078,13 @@ public bool IsSessionReady => _sessionReady;
             var socket = _ws;
             socket.OnOpen += () =>
             {
-                _relayFailures = 0;
+                // Orphaned sockets (shut down while connecting) must not touch live state.
+                if (_ws != socket) return;
+                // _relayFailures is reset in HandleSessionUpdated: a relay that opens and then drops
+                // before session.updated must still count toward the direct-OpenAI fallback.
+                _hasReceivedAssistantAudio = false;
+                _activeResponseId = null;
+                _cancelledResponseIds.Clear();
                 WorkerName = "Unassigned";
                 KnowledgeStatus = IsDirectMode ? "direct_openai" : "idle";
                 KnowledgeSourcesSummary = string.Empty;
@@ -992,10 +1137,13 @@ public bool IsSessionReady => _sessionReady;
             _sessionReady = true;
             _turnGeneration++;
             _reconnectAttempts = 0;
+            _relayFailures = 0;
             _executingToolCalls.Clear();
             _toolCalls.ClearAll();
             onConnectionState?.Invoke("connected");
             if (micStreamer != null && micStreamer.enabled) micStreamer.StartStreaming();
+            try { SessionReady?.Invoke(); }
+            catch (Exception ex) { Debug.LogWarning($"[OpenAI] SessionReady listener exception: {ex.Message}"); }
         }
 
         private void HandleSpeechStarted() => onUserSpeaking?.Invoke(true);
@@ -1024,6 +1172,12 @@ public bool IsSessionReady => _sessionReady;
 
         private void HandleResponseAudioDelta(string json)
         {
+            ResponseAudioDelta audio;
+            try { audio = JsonConvert.DeserializeObject<ResponseAudioDelta>(json); }
+            catch { return; }
+            if (audio == null || IsCancelledResponse(audio.ResponseId)) return;
+
+            _hasReceivedAssistantAudio = true;
             LogFirstAudioLatency();
             if (!_agentCurrentlySpeaking)
             {
@@ -1032,10 +1186,9 @@ public bool IsSessionReady => _sessionReady;
             }
             try
             {
-                var audio = JsonConvert.DeserializeObject<ResponseAudioDelta>(json);
-                if (!string.IsNullOrEmpty(audio?.DeltaBase64))
+                if (!string.IsNullOrEmpty(audio.DeltaBase64) && audioPlayer != null)
                     audioPlayer.EnqueueBase64Audio(audio.DeltaBase64);
-            } catch { 
+            } catch {
                 // ignore
             }
         }
@@ -1051,6 +1204,7 @@ public bool IsSessionReady => _sessionReady;
             try
             {
                 var part = JObject.Parse(json);
+                if (IsCancelledResponse((string)part["response_id"])) return;
                 string delta = (string)part["delta"];
                 if (!string.IsNullOrEmpty(delta))
                 {
@@ -1060,10 +1214,17 @@ public bool IsSessionReady => _sessionReady;
             } catch {}
         }
 
-        private void HandleResponseCreated()
+        private void HandleResponseCreated(string json)
         {
             _responseActive = true;
             _responseCreateSent = false;
+            try { _activeResponseId = (string)JObject.Parse(json)["response"]?["id"]; }
+            catch { _activeResponseId = null; }
+        }
+
+        private bool IsCancelledResponse(string responseId)
+        {
+            return !string.IsNullOrEmpty(responseId) && _cancelledResponseIds.Contains(responseId);
         }
 
         private void HandleResponseFinished()
@@ -1093,7 +1254,7 @@ public bool IsSessionReady => _sessionReady;
             {
                 var obj  = JObject.Parse(json);
                 var item = obj["item"] as JObject;
-                if (item?["type"]?.ToString() == "function_call")
+                if (item?["type"]?.ToString() == "function_call" && !IsCancelledResponse((string)obj["response_id"]))
                 {
                     var callId = item["call_id"]?.ToString();
                     var name   = item["name"]?.ToString();
@@ -1130,6 +1291,14 @@ public bool IsSessionReady => _sessionReady;
                 if (item?["type"]?.ToString() == "function_call")
                 {
                     var callId = item["call_id"]?.ToString();
+                    // Cancelled/truncated calls carry partial arguments: running them would apply
+                    // default-valued side effects (e.g. a 15° rotate) whose output is then discarded.
+                    if ((string)item["status"] == "incomplete" || IsCancelledResponse((string)obj["response_id"]))
+                    {
+                        if (!string.IsNullOrEmpty(callId)) _toolCalls.Clear(callId);
+                        StopThinkingSfx();
+                        return;
+                    }
                     if (!string.IsNullOrEmpty(callId))
                     {
                         _toolCalls.SetToolName(callId, item["name"]?.ToString());
@@ -1157,7 +1326,7 @@ public bool IsSessionReady => _sessionReady;
             }
             
             // Avoid the warnings while agent is speaking.
-            if (code == "input_audio_buffer_commit_empty")
+            if (code == "input_audio_buffer_commit_empty" || code == "response_cancel_not_active")
             {
                 return;
             }
@@ -1176,6 +1345,9 @@ public bool IsSessionReady => _sessionReady;
             _turnT0 = Time.realtimeSinceStartupAsDouble;
             _turnKind = kind;
             _turnFirstAudioLogged = false;
+            // Knowledge retrieval state is per turn; stale sources must not decorate later answers.
+            KnowledgeStatus = IsDirectMode ? "direct_openai" : "idle";
+            KnowledgeSourcesSummary = string.Empty;
         }
 
         private void LogFirstAudioLatency()

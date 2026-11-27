@@ -121,6 +121,13 @@ namespace OpenAI.RAG.Editor
                         var pSb = new StringBuilder();
                         foreach (var child in p.Descendants())
                         {
+                            // Text-box paragraphs nested inside this paragraph are emitted by their own <w:p>;
+                            // skip them here to avoid duplicating their text.
+                            if (child.Ancestors().FirstOrDefault(a => a.Name.LocalName == "p") != p)
+                            {
+                                continue;
+                            }
+
                             if (child.Name.LocalName == "t")
                             {
                                 pSb.Append(child.Value);
@@ -532,7 +539,9 @@ namespace OpenAI.RAG.Editor
                     index++;
                     break;
                 }
-                if (!char.IsWhiteSpace(c))
+                // Skip whitespace and any non-hex character so one malformed string cannot throw in
+                // Convert.ToByte and blank the whole PDF.
+                if (Uri.IsHexDigit(c))
                 {
                     sb.Append(c);
                 }

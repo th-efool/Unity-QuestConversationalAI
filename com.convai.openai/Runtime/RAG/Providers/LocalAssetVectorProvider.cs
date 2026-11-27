@@ -69,7 +69,8 @@ namespace OpenAI.RAG
             float[] queryEmbedding,
             int topK,
             float minScore,
-            string apiKeyOverride = null)
+            string apiKeyOverride = null,
+            RagTenantFilter filter = null)
         {
             var results = new List<RagSearchResult>();
 
@@ -90,6 +91,11 @@ namespace OpenAI.RAG
             {
                 var chunk = chunks[i];
                 if (chunk == null || chunk.embedding == null || chunk.embedding.Length == 0)
+                {
+                    continue;
+                }
+                chunk.HydrateTenantFromMetadataJson();
+                if (filter != null && !filter.IsEmpty && !filter.Matches(chunk))
                 {
                     continue;
                 }
@@ -170,7 +176,7 @@ namespace OpenAI.RAG
         /// so <see cref="RagLocalCache"/> can build a BM25 lexical + normalised dot-product index.
         /// Clones each embedding array so in-place normalisation does not mutate the serialized Unity asset.
         /// </summary>
-        public Task<(List<DocumentChunk> chunks, string error)> ExportAllAsync(string apiKeyOverride = null)
+        public Task<(List<DocumentChunk> chunks, string error)> ExportAllAsync(string apiKeyOverride = null, RagTenantFilter filter = null)
         {
             var exported = new List<DocumentChunk>();
             if (_config == null || _config.localDatabase == null)
@@ -188,6 +194,8 @@ namespace OpenAI.RAG
             {
                 var c = source[i];
                 if (c == null || string.IsNullOrWhiteSpace(c.text)) continue;
+                c.HydrateTenantFromMetadataJson();
+                if (filter != null && !filter.IsEmpty && !filter.Matches(c)) continue;
 
                 float[] vecCopy = null;
                 if (c.embedding != null && c.embedding.Length > 0)
@@ -202,7 +210,11 @@ namespace OpenAI.RAG
                     c.chunkIndex,
                     c.text,
                     vecCopy,
-                    c.metadataJson
+                    c.BuildMergedMetadataJson(),
+                    c.corporationCode,
+                    c.factoryCode,
+                    c.tags,
+                    c.documentSummary
                 ));
             }
 

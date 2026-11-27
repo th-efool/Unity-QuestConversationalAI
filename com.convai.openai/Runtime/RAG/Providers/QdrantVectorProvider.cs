@@ -95,6 +95,7 @@ namespace OpenAI.RAG
 
                     string pointId = GenerateDeterministicGuid(chunk.id).ToString();
 
+                    chunk.HydrateTenantFromMetadataJson();
                     var payload = new JObject
                     {
                         ["chunk_id"] = chunk.id ?? string.Empty,
@@ -102,7 +103,11 @@ namespace OpenAI.RAG
                         ["source_name"] = chunk.sourceName ?? string.Empty,
                         ["chunk_index"] = chunk.chunkIndex,
                         ["text"] = chunk.text ?? string.Empty,
-                        ["metadata_json"] = chunk.metadataJson ?? string.Empty
+                        ["corporation_code"] = (chunk.corporationCode ?? string.Empty).Trim().ToUpperInvariant(),
+                        ["factory_code"] = (chunk.factoryCode ?? string.Empty).Trim().ToUpperInvariant(),
+                        ["tags"] = chunk.tags ?? string.Empty,
+                        ["document_summary"] = chunk.documentSummary ?? string.Empty,
+                        ["metadata_json"] = chunk.BuildMergedMetadataJson()
                     };
 
                     var pointObj = new JObject
@@ -166,7 +171,8 @@ namespace OpenAI.RAG
             float[] queryEmbedding,
             int topK,
             float minScore,
-            string apiKeyOverride = null)
+            string apiKeyOverride = null,
+            RagTenantFilter filter = null)
         {
             var results = new List<RagSearchResult>();
 
@@ -192,12 +198,21 @@ namespace OpenAI.RAG
 
             int limit = topK > 0 ? topK : 3;
 
+            // Server-side tenant filter so small tenants are not starved by a global top-K. On clusters in strict
+            // mode without payload indexes the filter is rejected; then over-fetch and filter on the client.
+            var tenantFilter = _serverFilterUnsupported ? null : BuildTenantFilter(filter);
+            bool clientFiltering = tenantFilter == null && filter != null && !filter.IsEmpty;
+
             var requestBody = new JObject
             {
                 ["vector"] = new JArray(queryEmbedding),
-                ["limit"] = limit,
+                ["limit"] = clientFiltering ? Math.Min(200, limit * 10) : limit,
                 ["with_payload"] = true
             };
+            if (tenantFilter != null)
+            {
+                requestBody["filter"] = tenantFilter;
+            }
 
             if (minScore > 0f)
             {
@@ -224,6 +239,11 @@ namespace OpenAI.RAG
                 string responseText = request.downloadHandler != null ? request.downloadHandler.text : string.Empty;
                 if (request.result != UnityWebRequest.Result.Success && request.responseCode != 200)
                 {
+                    if (tenantFilter != null && IsMissingIndexError(request.responseCode, responseText))
+                    {
+                        _serverFilterUnsupported = true;
+                        return await QueryAsync(queryEmbedding, topK, minScore, apiKeyOverride, filter);
+                    }
                     return (results, FormatHttpError(request, request.responseCode, responseText));
                 }
 
@@ -250,16 +270,28 @@ namespace OpenAI.RAG
                             string chunkId = payload?["chunk_id"]?.ToString() ?? match["id"]?.ToString();
                             string docId = payload?["document_id"]?.ToString() ?? string.Empty;
                             string sourceName = payload?["source_name"]?.ToString() ?? string.Empty;
-                            int chunkIndex = payload?["chunk_index"]?.Value<int>() ?? 0;
+                            int chunkIndex = (int?)payload?["chunk_index"] ?? 0;
                             string text = payload?["text"]?.ToString() ?? payload?["content"]?.ToString() ?? string.Empty;
                             string metadata = payload?["metadata_json"]?.ToString() ?? string.Empty;
+                            string corpCode = payload?["corporation_code"]?.ToString() ?? string.Empty;
+                            string facCode = payload?["factory_code"]?.ToString() ?? string.Empty;
+                            string tags = payload?["tags"]?.ToString() ?? string.Empty;
+                            string docSummary = payload?["document_summary"]?.ToString() ?? string.Empty;
 
-                            var chunk = new DocumentChunk(chunkId, docId, sourceName, chunkIndex, text, null, metadata);
+                            var chunk = new DocumentChunk(chunkId, docId, sourceName, chunkIndex, text, null, metadata, corpCode, facCode, tags, docSummary);
+                            if (filter != null && !filter.IsEmpty && !filter.Matches(chunk))
+                            {
+                                continue;
+                            }
                             results.Add(new RagSearchResult(chunk, score));
                         }
                     }
 
                     results.Sort((a, b) => b.score.CompareTo(a.score));
+                    if (results.Count > limit)
+                    {
+                        results.RemoveRange(limit, results.Count - limit);
+                    }
                     return (results, null);
                 }
                 catch (Exception ex)
@@ -305,14 +337,24 @@ namespace OpenAI.RAG
                 try
                 {
                     await SendWebRequestAsync(req);
-                    if (req.result == UnityWebRequest.Result.Success && (req.responseCode == 200 || req.responseCode == 202))
-                    {
-                        return (true, null);
-                    }
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Fall back to collection drop and recreate
+                    return (false, $"Network error while clearing Qdrant collection '{collection}': {ex.Message}");
+                }
+
+                if (req.result == UnityWebRequest.Result.Success && (req.responseCode == 200 || req.responseCode == 202))
+                {
+                    return (true, null);
+                }
+
+                // Only fall back to the destructive drop/recreate when the filtered delete endpoint is
+                // unsupported (405) or the collection does not exist (404). Any other failure (timeouts,
+                // auth, 5xx) is reported instead of dropping the collection and its index configuration.
+                if (req.responseCode != 404 && req.responseCode != 405)
+                {
+                    string resp = req.downloadHandler != null ? req.downloadHandler.text : string.Empty;
+                    return (false, FormatHttpError(req, req.responseCode, resp));
                 }
             }
 
@@ -482,6 +524,7 @@ namespace OpenAI.RAG
 
                 if (checkReq.result == UnityWebRequest.Result.Success && checkReq.responseCode == 200)
                 {
+                    await EnsureTenantIndexesAsync(baseUri, collection, apiKey);
                     return (true, null);
                 }
 
@@ -493,8 +536,39 @@ namespace OpenAI.RAG
             }
 
             // Collection was 404, create it
-            return await CreateCollectionAsync(apiKeyOverride);
+            var created = await CreateCollectionAsync(apiKeyOverride);
+            if (created.ok) await EnsureTenantIndexesAsync(baseUri, collection, apiKey);
+            return created;
         }
+
+        /// <summary>
+        /// Creates keyword payload indexes for the tenant fields (idempotent). Required for server-side tenant
+        /// filtering on clusters running in strict mode; also speeds filtering elsewhere. Failures are ignored
+        /// because search falls back to client-side filtering.
+        /// </summary>
+        private async Task EnsureTenantIndexesAsync(string baseUri, string collection, string apiKey)
+        {
+            if (_tenantIndexesEnsured) return;
+            bool allOk = true;
+            foreach (var field in new[] { "corporation_code", "factory_code" })
+            {
+                var body = new JObject { ["field_name"] = field, ["field_schema"] = "keyword" }.ToString(Formatting.None);
+                using (var req = new UnityWebRequest($"{baseUri}/collections/{collection}/index?wait=true", UnityWebRequest.kHttpVerbPUT))
+                {
+                    req.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(body));
+                    req.downloadHandler = new DownloadHandlerBuffer();
+                    ApplyHeaders(req, apiKey);
+                    req.timeout = 30;
+                    try { await SendWebRequestAsync(req); }
+                    catch (Exception) { allOk = false; continue; }
+                    if (req.responseCode < 200 || req.responseCode >= 300) allOk = false;
+                }
+            }
+            _tenantIndexesEnsured = allOk;
+            if (allOk) _serverFilterUnsupported = false;
+        }
+
+        private bool _tenantIndexesEnsured;
 
         /// <summary>
         /// Creates a new Qdrant collection configured for cosine similarity and the configured dimensionality.
@@ -549,7 +623,7 @@ namespace OpenAI.RAG
         /// scroll API, so the knowledge base can be mirrored into a local in-memory index.
         /// Endpoint: POST /collections/{collection}/points/scroll
         /// </summary>
-        public async Task<(List<DocumentChunk> chunks, string error)> ExportAllAsync(string apiKeyOverride = null)
+        public async Task<(List<DocumentChunk> chunks, string error)> ExportAllAsync(string apiKeyOverride = null, RagTenantFilter filter = null)
         {
             var all = new List<DocumentChunk>();
             string baseUri = GetBaseUri();
@@ -561,8 +635,11 @@ namespace OpenAI.RAG
             string url = $"{baseUri}/collections/{GetCollectionName()}/points/scroll";
             string apiKey = GetApiKey(apiKeyOverride);
             JToken offset = null;
+            var tenantFilter = _serverFilterUnsupported ? null : BuildTenantFilter(filter);
+            const int maxPages = 400;
+            bool exhausted = false;
 
-            for (int page = 0; page < 400; page++)
+            for (int page = 0; page < maxPages; page++)
             {
                 var requestBody = new JObject
                 {
@@ -570,6 +647,10 @@ namespace OpenAI.RAG
                     ["with_payload"] = true,
                     ["with_vector"] = true
                 };
+                if (tenantFilter != null)
+                {
+                    requestBody["filter"] = tenantFilter.DeepClone();
+                }
                 if (offset != null && offset.Type != JTokenType.Null)
                 {
                     requestBody["offset"] = offset;
@@ -596,6 +677,14 @@ namespace OpenAI.RAG
                     responseText = request.downloadHandler != null ? request.downloadHandler.text : string.Empty;
                     if (request.result != UnityWebRequest.Result.Success && request.responseCode != 200)
                     {
+                        if (tenantFilter != null && page == 0 && IsMissingIndexError(request.responseCode, responseText))
+                        {
+                            // Strict-mode cluster without payload indexes: export unfiltered, filter below on the client.
+                            _serverFilterUnsupported = true;
+                            tenantFilter = null;
+                            page = -1;
+                            continue;
+                        }
                         return (all, FormatHttpError(request, request.responseCode, responseText));
                     }
                 }
@@ -603,6 +692,10 @@ namespace OpenAI.RAG
                 try
                 {
                     var (pageChunks, next) = await Task.Run(() => ParseScrollPage(responseText));
+                    if (filter != null && !filter.IsEmpty)
+                    {
+                        pageChunks.RemoveAll(c => !filter.Matches(c));
+                    }
                     all.AddRange(pageChunks);
                     offset = next;
                 }
@@ -613,11 +706,118 @@ namespace OpenAI.RAG
 
                 if (offset == null || offset.Type == JTokenType.Null)
                 {
+                    exhausted = true;
                     break;
                 }
             }
 
+            if (!exhausted)
+            {
+                return (all, $"Qdrant export truncated: page cap ({maxPages} pages) reached with more points remaining.");
+            }
+
             return (all, null);
+        }
+
+        /// <summary>
+        /// Deletes every point whose payload <c>document_id</c> equals <paramref name="documentId"/>.
+        /// Used before re-ingesting a document so stale trailing chunks from an older version are removed.
+        /// A missing collection (HTTP 404) is treated as success.
+        /// Endpoint: POST /collections/{collection}/points/delete?wait=true
+        /// </summary>
+        public async Task<(bool ok, string error)> DeleteByDocumentIdAsync(string documentId, string apiKeyOverride = null)
+        {
+            if (string.IsNullOrEmpty(documentId))
+            {
+                return (true, null);
+            }
+
+            string baseUri = GetBaseUri();
+            if (string.IsNullOrEmpty(baseUri))
+            {
+                return (false, "Qdrant Database URI is not configured in RagConfig.");
+            }
+
+            string url = $"{baseUri}/collections/{GetCollectionName()}/points/delete?wait=true";
+            var body = new JObject
+            {
+                ["filter"] = new JObject
+                {
+                    ["must"] = new JArray
+                    {
+                        new JObject { ["key"] = "document_id", ["match"] = new JObject { ["value"] = documentId } }
+                    }
+                }
+            };
+
+            byte[] bodyRaw = Encoding.UTF8.GetBytes(body.ToString(Formatting.None));
+            using (var request = new UnityWebRequest(url, UnityWebRequest.kHttpVerbPOST))
+            {
+                request.uploadHandler = new UploadHandlerRaw(bodyRaw);
+                request.downloadHandler = new DownloadHandlerBuffer();
+                ApplyHeaders(request, GetApiKey(apiKeyOverride));
+                request.timeout = 30;
+
+                try
+                {
+                    await SendWebRequestAsync(request);
+                }
+                catch (Exception ex)
+                {
+                    return (false, $"Network error during Qdrant delete: {ex.Message}");
+                }
+
+                if (request.responseCode == 404 || (request.result == UnityWebRequest.Result.Success && request.responseCode < 300))
+                {
+                    return (true, null);
+                }
+
+                string resp = request.downloadHandler != null ? request.downloadHandler.text : string.Empty;
+                return (false, FormatHttpError(request, request.responseCode, resp));
+            }
+        }
+
+        private static JObject BuildTenantFilter(RagTenantFilter filter)
+        {
+            if (filter == null || filter.IsEmpty)
+            {
+                return null;
+            }
+
+            // Ingestion stores tenant codes upper-cased; Qdrant keyword match is case-sensitive.
+            // Untagged chunks (field missing, null or "") are shared with every tenant (see RagTenantFilter.Matches).
+            var must = new JArray();
+            if (!string.IsNullOrWhiteSpace(filter.corporationCode))
+            {
+                must.Add(TenantClause("corporation_code", filter.corporationCode.Trim().ToUpperInvariant()));
+            }
+            if (!string.IsNullOrWhiteSpace(filter.factoryCode))
+            {
+                must.Add(TenantClause("factory_code", filter.factoryCode.Trim().ToUpperInvariant()));
+            }
+
+            return must.Count > 0 ? new JObject { ["must"] = must } : null;
+        }
+
+        // Set once a cluster rejects tenant filters (strict mode, no payload index); then filter on the client.
+        private bool _serverFilterUnsupported;
+
+        private static bool IsMissingIndexError(long status, string body)
+        {
+            return status == 400 && !string.IsNullOrEmpty(body) && body.IndexOf("Index required", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static JObject TenantClause(string key, string value)
+        {
+            return new JObject
+            {
+                ["should"] = new JArray
+                {
+                    new JObject { ["key"] = key, ["match"] = new JObject { ["value"] = value } },
+                    new JObject { ["key"] = key, ["match"] = new JObject { ["value"] = string.Empty } },
+                    new JObject { ["is_empty"] = new JObject { ["key"] = key } }
+                }
+            };
         }
 
         private static (List<DocumentChunk> chunks, JToken next) ParseScrollPage(string json)
@@ -640,8 +840,12 @@ namespace OpenAI.RAG
                     string chunkId = payload?["chunk_id"]?.ToString() ?? point["id"]?.ToString();
                     string docId = payload?["document_id"]?.ToString() ?? string.Empty;
                     string sourceName = payload?["source_name"]?.ToString() ?? string.Empty;
-                    int chunkIndex = payload?["chunk_index"]?.Value<int>() ?? 0;
+                    int chunkIndex = (int?)payload?["chunk_index"] ?? 0;
                     string metadata = payload?["metadata_json"]?.ToString() ?? string.Empty;
+                    string corpCode = payload?["corporation_code"]?.ToString() ?? string.Empty;
+                    string facCode = payload?["factory_code"]?.ToString() ?? string.Empty;
+                    string tags = payload?["tags"]?.ToString() ?? string.Empty;
+                    string docSummary = payload?["document_summary"]?.ToString() ?? string.Empty;
 
                     float[] vector = null;
                     var vec = point["vector"] as JArray;
@@ -654,7 +858,7 @@ namespace OpenAI.RAG
                         }
                     }
 
-                    chunks.Add(new DocumentChunk(chunkId, docId, sourceName, chunkIndex, text, vector, metadata));
+                    chunks.Add(new DocumentChunk(chunkId, docId, sourceName, chunkIndex, text, vector, metadata, corpCode, facCode, tags, docSummary));
                 }
             }
 

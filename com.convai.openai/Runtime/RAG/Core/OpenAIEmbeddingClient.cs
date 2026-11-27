@@ -112,6 +112,14 @@ namespace OpenAI.RAG
                 ["encoding_format"] = "float"
             };
 
+            // text-embedding-3* models support native dimension shortening; request the configured size so
+            // vectors match the collection/table/asset dimensionality. Older models (ada-002) reject this field.
+            if (_config != null && _config.dimensions > 0 &&
+                model.Trim().StartsWith("text-embedding-3", StringComparison.OrdinalIgnoreCase))
+            {
+                requestBody["dimensions"] = _config.dimensions;
+            }
+
             string jsonString = requestBody.ToString(Newtonsoft.Json.Formatting.None);
             byte[] bodyRaw = Encoding.UTF8.GetBytes(jsonString);
 

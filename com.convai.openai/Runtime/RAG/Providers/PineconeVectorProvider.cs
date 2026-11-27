@@ -48,6 +48,36 @@ namespace OpenAI.RAG
                 return (true, null);
             }
 
+            // Pinecone rejects upsert requests larger than 2 MB; 1536-d vectors plus text metadata
+            // can approach that at ~100 records, so send in smaller sub-batches.
+            for (int start = 0; start < chunks.Count; start += MaxUpsertBatchSize)
+            {
+                int count = Math.Min(MaxUpsertBatchSize, chunks.Count - start);
+                var sub = new List<DocumentChunk>(count);
+                for (int k = 0; k < count; k++)
+                {
+                    sub.Add(chunks[start + k]);
+                }
+
+                var (ok, error) = await UpsertBatchAsync(sub, apiKeyOverride);
+                if (!ok)
+                {
+                    return (false, error);
+                }
+            }
+
+            return (true, null);
+        }
+
+        private const int MaxUpsertBatchSize = 40;
+
+        private async Task<(bool ok, string error)> UpsertBatchAsync(IReadOnlyList<DocumentChunk> chunks, string apiKeyOverride)
+        {
+            if (chunks == null || chunks.Count == 0)
+            {
+                return (true, null);
+            }
+
             string apiKey = ResolveApiKey(apiKeyOverride);
             if (string.IsNullOrWhiteSpace(apiKey))
             {
@@ -79,12 +109,19 @@ namespace OpenAI.RAG
                     valuesArray.Add(chunk.embedding[v]);
                 }
 
+                chunk.HydrateTenantFromMetadataJson();
                 var metadata = new JObject
                 {
                     ["document_id"] = chunk.documentId ?? string.Empty,
                     ["source_name"] = chunk.sourceName ?? string.Empty,
                     ["chunk_index"] = chunk.chunkIndex,
-                    ["text"] = chunk.text ?? string.Empty
+                    ["text"] = chunk.text ?? string.Empty,
+                    ["corporation_code"] = (chunk.corporationCode ?? string.Empty).Trim().ToUpperInvariant(),
+                    ["factory_code"] = (chunk.factoryCode ?? string.Empty).Trim().ToUpperInvariant(),
+                    ["machine_name"] = chunk.machineName ?? string.Empty,
+                    ["tags"] = chunk.tags ?? string.Empty,
+                    ["document_summary"] = chunk.documentSummary ?? string.Empty,
+                    ["metadata_json"] = chunk.BuildMergedMetadataJson()
                 };
 
                 var vectorObj = new JObject
@@ -155,7 +192,7 @@ namespace OpenAI.RAG
         /// <param name="minScore">Minimum similarity score threshold (0.0 to 1.0).</param>
         /// <param name="apiKeyOverride">Optional API key override.</param>
         /// <returns>Ranked search results and error description if failed.</returns>
-        public async Task<(List<RagSearchResult> results, string error)> QueryAsync(float[] queryEmbedding, int topK, float minScore, string apiKeyOverride = null)
+        public async Task<(List<RagSearchResult> results, string error)> QueryAsync(float[] queryEmbedding, int topK, float minScore, string apiKeyOverride = null, RagTenantFilter filter = null)
         {
             if (queryEmbedding == null || queryEmbedding.Length == 0)
             {
@@ -194,6 +231,17 @@ namespace OpenAI.RAG
                 ["includeValues"] = false
             };
 
+            if (filter != null && !filter.IsEmpty)
+            {
+                var filterObj = new JObject();
+                // "" = untagged chunk, shared with every tenant (ingestion always writes the field).
+                if (!string.IsNullOrWhiteSpace(filter.corporationCode))
+                    filterObj["corporation_code"] = new JObject { ["$in"] = new JArray(filter.corporationCode.Trim().ToUpperInvariant(), string.Empty) };
+                if (!string.IsNullOrWhiteSpace(filter.factoryCode))
+                    filterObj["factory_code"] = new JObject { ["$in"] = new JArray(filter.factoryCode.Trim().ToUpperInvariant(), string.Empty) };
+                if (filterObj.Count > 0) requestBody["filter"] = filterObj;
+            }
+
             string url = $"{baseUri}/query";
             string jsonString = requestBody.ToString(Formatting.None);
             byte[] bodyRaw = Encoding.UTF8.GetBytes(jsonString);
@@ -223,7 +271,16 @@ namespace OpenAI.RAG
                 {
                     if (!string.IsNullOrEmpty(responseText) && responseText.IndexOf("document schema", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
-                        return await SearchDocumentsAsync(queryEmbedding, effectiveTopK, minScore, baseUri, ns, apiKey);
+                        int docTopK = (filter != null && !filter.IsEmpty)
+                            ? Math.Min(200, Math.Max(effectiveTopK * 10, effectiveTopK))
+                            : effectiveTopK;
+                        var docSearch = await SearchDocumentsAsync(queryEmbedding, docTopK, minScore, baseUri, ns, apiKey);
+                        if (docSearch.results != null && filter != null && !filter.IsEmpty)
+                        {
+                            docSearch.results.RemoveAll(r => r?.chunk == null || !filter.Matches(r.chunk));
+                            if (docSearch.results.Count > effectiveTopK) docSearch.results.RemoveRange(effectiveTopK, docSearch.results.Count - effectiveTopK);
+                        }
+                        return docSearch;
                     }
                     return (null, FormatHttpError(request, responseCode, responseText));
                 }
@@ -376,7 +433,7 @@ namespace OpenAI.RAG
         /// namespace so the knowledge base can be mirrored into <see cref="RagLocalIndex"/>.
         /// Supports both standard vector indexes (2024-07) and document-schema indexes (2026-07).
         /// </summary>
-        public async Task<(List<DocumentChunk> chunks, string error)> ExportAllAsync(string apiKeyOverride = null)
+        public async Task<(List<DocumentChunk> chunks, string error)> ExportAllAsync(string apiKeyOverride = null, RagTenantFilter filter = null)
         {
             var all = new List<DocumentChunk>();
             string apiKey = ResolveApiKey(apiKeyOverride);
@@ -394,8 +451,10 @@ namespace OpenAI.RAG
             string ns = _config != null ? _config.GetEffectiveCollectionOrTable() : string.Empty;
             var allIds = new List<string>();
             string nextToken = null;
+            const int maxListPages = 100;
+            bool listExhausted = false;
 
-            for (int page = 0; page < 100; page++)
+            for (int page = 0; page < maxListPages; page++)
             {
                 var sbUrl = new StringBuilder($"{baseUri}/vectors/list?limit=100");
                 if (!string.IsNullOrEmpty(ns))
@@ -429,7 +488,7 @@ namespace OpenAI.RAG
                     {
                         if (!string.IsNullOrEmpty(responseText) && responseText.IndexOf("document schema", StringComparison.OrdinalIgnoreCase) >= 0)
                         {
-                            return await ExportAllDocumentsAsync(baseUri, ns, apiKey);
+                            return await ExportAllDocumentsAsync(baseUri, ns, apiKey, filter);
                         }
                         return (all, FormatHttpError(request, request.responseCode, responseText));
                     }
@@ -448,8 +507,14 @@ namespace OpenAI.RAG
 
                 if (string.IsNullOrEmpty(nextToken))
                 {
+                    listExhausted = true;
                     break;
                 }
+            }
+
+            if (!listExhausted)
+            {
+                return (all, $"Pinecone export truncated: list page cap ({maxListPages} pages) reached with more vectors remaining.");
             }
 
             if (allIds.Count == 0)
@@ -499,6 +564,7 @@ namespace OpenAI.RAG
                 try
                 {
                     var batchChunks = await Task.Run(() => ParseFetchRecords(fetchText));
+                    if (filter != null && !filter.IsEmpty) batchChunks.RemoveAll(c => !filter.Matches(c));
                     all.AddRange(batchChunks);
                 }
                 catch (Exception ex)
@@ -510,7 +576,7 @@ namespace OpenAI.RAG
             return (all, null);
         }
 
-        private async Task<(List<DocumentChunk> chunks, string error)> ExportAllDocumentsAsync(string baseUri, string ns, string apiKey)
+        private async Task<(List<DocumentChunk> chunks, string error)> ExportAllDocumentsAsync(string baseUri, string ns, string apiKey, RagTenantFilter filter)
         {
             var all = new List<DocumentChunk>();
             string listUrl = string.IsNullOrEmpty(ns)
@@ -522,8 +588,10 @@ namespace OpenAI.RAG
 
             var allIds = new List<string>();
             string nextToken = null;
+            const int maxListPages = 100;
+            bool listExhausted = false;
 
-            for (int page = 0; page < 100; page++)
+            for (int page = 0; page < maxListPages; page++)
             {
                 var listBody = new JObject { ["limit"] = 100 };
                 if (!string.IsNullOrEmpty(nextToken))
@@ -571,8 +639,14 @@ namespace OpenAI.RAG
 
                 if (string.IsNullOrEmpty(nextToken))
                 {
+                    listExhausted = true;
                     break;
                 }
+            }
+
+            if (!listExhausted)
+            {
+                return (all, $"Pinecone export truncated: documents/list page cap ({maxListPages} pages) reached with more documents remaining.");
             }
 
             if (allIds.Count == 0)
@@ -622,6 +696,7 @@ namespace OpenAI.RAG
                 try
                 {
                     var batchChunks = await Task.Run(() => ParseFetchRecords(fetchText));
+                    if (filter != null && !filter.IsEmpty) batchChunks.RemoveAll(c => !filter.Matches(c));
                     all.AddRange(batchChunks);
                 }
                 catch (Exception ex)
@@ -703,11 +778,45 @@ namespace OpenAI.RAG
                     }
                 }
 
-                string metadataJson = meta != null ? meta.ToString(Formatting.None) : "{}";
+                string metadataJson = meta != null
+                    ? ResolveStoredMetadataJson(meta)
+                    : (obj["metadata_json"]?.Type == JTokenType.String ? obj["metadata_json"].ToString() : "{}");
                 chunks.Add(new DocumentChunk(id, docId, source, chunkIndex, text, vector, metadataJson));
             }
 
             return chunks;
+        }
+
+        /// <summary>
+        /// Returns the original merged metadata JSON stored under <c>metadata_json</c> (which carries machine_name,
+        /// tenant codes, tags, etc.), falling back to the raw Pinecone metadata/fields object when absent.
+        /// </summary>
+        private static string ResolveStoredMetadataJson(JObject meta)
+        {
+            if (meta == null) return "{}";
+            string nested = meta["metadata_json"]?.Type == JTokenType.String ? meta["metadata_json"].ToString() : null;
+            if (!string.IsNullOrWhiteSpace(nested))
+            {
+                try
+                {
+                    var parsed = JObject.Parse(nested);
+                    // Fill in top-level keys the nested JSON may be missing (older records).
+                    foreach (var key in new[] { "corporation_code", "factory_code", "machine_name", "tags", "document_summary" })
+                    {
+                        if (parsed[key] == null && meta[key] != null && meta[key].Type == JTokenType.String && !string.IsNullOrWhiteSpace(meta[key].ToString()))
+                        {
+                            parsed[key] = meta[key].ToString();
+                        }
+                    }
+                    return parsed.ToString(Formatting.None);
+                }
+                catch
+                {
+                    // Malformed nested JSON; fall through to the raw metadata object.
+                }
+            }
+
+            return meta.ToString(Formatting.None);
         }
 
         /// <summary>
@@ -767,6 +876,7 @@ namespace OpenAI.RAG
                     }
                 }
 
+                chunk.HydrateTenantFromMetadataJson();
                 var doc = new JObject
                 {
                     ["_id"] = !string.IsNullOrEmpty(chunk.id) ? chunk.id : Guid.NewGuid().ToString("N"),
@@ -774,6 +884,11 @@ namespace OpenAI.RAG
                     ["document_id"] = chunk.documentId ?? string.Empty,
                     ["source_name"] = chunk.sourceName ?? string.Empty,
                     ["chunk_index"] = chunk.chunkIndex,
+                    ["corporation_code"] = chunk.corporationCode ?? string.Empty,
+                    ["factory_code"] = chunk.factoryCode ?? string.Empty,
+                    ["tags"] = chunk.tags ?? string.Empty,
+                    ["document_summary"] = chunk.documentSummary ?? string.Empty,
+                    ["metadata_json"] = chunk.BuildMergedMetadataJson(),
                     ["embedding"] = embArray
                 };
                 docsArray.Add(doc);
@@ -832,7 +947,7 @@ namespace OpenAI.RAG
                         ["values"] = valuesArray
                     }
                 },
-                ["fields"] = new JArray("text", "source_name", "document_id", "chunk_index")
+                ["fields"] = new JArray("text", "source_name", "document_id", "chunk_index", "corporation_code", "factory_code", "tags", "document_summary", "metadata_json")
             };
 
             byte[] bodyRaw = Encoding.UTF8.GetBytes(searchBody.ToString(Formatting.None));
@@ -909,7 +1024,7 @@ namespace OpenAI.RAG
                         chunkIndex: chunkIndex,
                         text: text,
                         embedding: null,
-                        metadataJson: metadata != null ? metadata.ToString(Formatting.None) : null
+                        metadataJson: metadata != null ? ResolveStoredMetadataJson(metadata) : null
                     );
 
                     results.Add(new RagSearchResult(chunk, score));

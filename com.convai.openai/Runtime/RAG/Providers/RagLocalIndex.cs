@@ -17,6 +17,11 @@ namespace OpenAI.RAG
         public int chunkIndex;
         public string text;
         public string metadataJson;
+        public string corporationCode;
+        public string factoryCode;
+        public string machineName;
+        public string tags;
+        public string documentSummary;
         public float[] vector;
     }
 
@@ -47,7 +52,7 @@ namespace OpenAI.RAG
         private const float K1 = 1.5f;
         private const float B = 0.75f;
         private const int FileMagic = 0x43474152; // "RAGC"
-        private const int FileVersion = 1;
+        private const int FileVersion = 3;
 
         private static readonly HashSet<string> StopWords = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -78,8 +83,58 @@ namespace OpenAI.RAG
             return _entries[index];
         }
 
+        /// <summary>
+        /// Builds a deduplicated manifest of all loaded manuals/files, tags, and summaries for AI Memory injection.
+        /// </summary>
+        public List<RagDocumentManifestEntry> GetDocumentManifest()
+        {
+            var map = new Dictionary<string, RagDocumentManifestEntry>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < _entries.Length; i++)
+            {
+                var e = _entries[i];
+                if (e == null) continue;
+                string key = string.IsNullOrWhiteSpace(e.sourceName) ? (e.documentId ?? $"doc_{i}") : e.sourceName.Trim();
+                if (!map.TryGetValue(key, out var item))
+                {
+                    string fallbackSummary = !string.IsNullOrWhiteSpace(e.documentSummary)
+                        ? e.documentSummary.Trim()
+                        : (!string.IsNullOrWhiteSpace(e.text)
+                            ? e.text.Replace('\n', ' ').Trim().Substring(0, Math.Min(140, e.text.Trim().Length))
+                            : string.Empty);
+                    item = new RagDocumentManifestEntry
+                    {
+                        sourceName = key,
+                        corporationCode = e.corporationCode ?? string.Empty,
+                        factoryCode = e.factoryCode ?? string.Empty,
+                        machineName = e.machineName ?? string.Empty,
+                        tags = e.tags ?? string.Empty,
+                        summary = fallbackSummary,
+                        chunkCount = 0
+                    };
+                    map[key] = item;
+                }
+                else
+                {
+                    if (string.IsNullOrWhiteSpace(item.machineName) && !string.IsNullOrWhiteSpace(e.machineName)) item.machineName = e.machineName.Trim();
+                    if (string.IsNullOrWhiteSpace(item.tags) && !string.IsNullOrWhiteSpace(e.tags)) item.tags = e.tags.Trim();
+                    if (string.IsNullOrWhiteSpace(item.summary) && !string.IsNullOrWhiteSpace(e.documentSummary)) item.summary = e.documentSummary.Trim();
+                }
+                item.chunkCount++;
+            }
+            return new List<RagDocumentManifestEntry>(map.Values);
+        }
+
         /// <summary>Builds the lexical and vector index. Normalises each entry vector in place.</summary>
-        public RagLocalIndex(IList<RagIndexEntry> entries)
+        public RagLocalIndex(IList<RagIndexEntry> entries) : this(entries, false)
+        {
+        }
+
+        /// <summary>
+        /// Builds the lexical and vector index. Pass <paramref name="vectorsAlreadyNormalized"/> = true when the
+        /// entries are shared with another live index (e.g. from <see cref="OfflineKnowledgeStore"/>) so their
+        /// arrays are never written while being read.
+        /// </summary>
+        public RagLocalIndex(IList<RagIndexEntry> entries, bool vectorsAlreadyNormalized)
         {
             if (entries == null) throw new ArgumentNullException("entries");
 
@@ -94,14 +149,14 @@ namespace OpenAI.RAG
                 var e = entries[i];
                 _entries[i] = e;
 
-                if (e.vector != null && e.vector.Length > 0)
+                if (!vectorsAlreadyNormalized && e.vector != null && e.vector.Length > 0)
                 {
                     Normalize(e.vector);
                 }
 
                 var tf = new Dictionary<string, int>(StringComparer.Ordinal);
                 int len = 0;
-                var tokens = Tokenize((e.sourceName ?? string.Empty) + " " + (e.text ?? string.Empty));
+                var tokens = Tokenize((e.sourceName ?? string.Empty) + " " + (e.machineName ?? string.Empty) + " " + (e.tags ?? string.Empty) + " " + (e.text ?? string.Empty));
                 for (int t = 0; t < tokens.Count; t++)
                 {
                     int c;
@@ -275,6 +330,11 @@ namespace OpenAI.RAG
                     w.Write(e.chunkIndex);
                     w.Write(e.text ?? string.Empty);
                     w.Write(e.metadataJson ?? string.Empty);
+                    w.Write(e.corporationCode ?? string.Empty);
+                    w.Write(e.factoryCode ?? string.Empty);
+                    w.Write(e.machineName ?? string.Empty);
+                    w.Write(e.tags ?? string.Empty);
+                    w.Write(e.documentSummary ?? string.Empty);
                     int vl = e.vector != null ? e.vector.Length : 0;
                     w.Write(vl);
                     for (int d = 0; d < vl; d++) w.Write(e.vector[d]);
@@ -315,6 +375,11 @@ namespace OpenAI.RAG
                         e.chunkIndex = r.ReadInt32();
                         e.text = r.ReadString();
                         e.metadataJson = r.ReadString();
+                        e.corporationCode = r.ReadString();
+                        e.factoryCode = r.ReadString();
+                        e.machineName = r.ReadString();
+                        e.tags = r.ReadString();
+                        e.documentSummary = r.ReadString();
                         int vl = r.ReadInt32();
                         if (vl < 0 || vl > 65536) return null;
                         if (vl > 0)

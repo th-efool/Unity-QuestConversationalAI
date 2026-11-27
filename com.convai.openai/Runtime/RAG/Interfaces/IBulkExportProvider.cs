@@ -14,6 +14,6 @@ namespace OpenAI.RAG
         /// </summary>
         /// <param name="apiKeyOverride">Optional backend API key override.</param>
         /// <returns>All chunks and an error description if the export failed.</returns>
-        Task<(List<DocumentChunk> chunks, string error)> ExportAllAsync(string apiKeyOverride = null);
+        Task<(List<DocumentChunk> chunks, string error)> ExportAllAsync(string apiKeyOverride = null, RagTenantFilter filter = null);
     }
 }

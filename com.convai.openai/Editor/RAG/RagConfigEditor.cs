@@ -42,14 +42,14 @@ namespace OpenAI.RAG.Editor
                 if (GUILayout.Button("Copy Supabase pgvector SQL Setup to Clipboard", GUILayout.Height(26)))
                 {
                     string sql = SupabaseVectorProvider.GetSqlSetupScript(
-                        config.collectionOrTableName,
-                        config.supabaseRpcFunctionName,
+                        config.GetEffectiveCollectionOrTable(),
+                        config.GetEffectiveRpcFunction(),
                         config.dimensions);
 
                     GUIUtility.systemCopyBuffer = sql;
                     EditorUtility.DisplayDialog(
                         "Supabase SQL Setup Copied",
-                        $"The PostgreSQL pgvector setup script for table '{config.collectionOrTableName}' and function '{config.supabaseRpcFunctionName}' (dimension: {config.dimensions}) has been copied to your clipboard.\n\nOpen your Supabase project dashboard -> SQL Editor -> paste and run.",
+                        $"The PostgreSQL pgvector setup script for table '{config.GetEffectiveCollectionOrTable()}' and function '{config.GetEffectiveRpcFunction()}' (dimension: {config.dimensions}) has been copied to your clipboard.\n\nOpen your Supabase project dashboard -> SQL Editor -> paste and run.",
                         "OK");
                 }
             }
@@ -60,7 +60,7 @@ namespace OpenAI.RAG.Editor
             if (GUILayout.Button(_isTestingConnection ? "Testing Connection..." : "Test Vector DB Connection", GUILayout.Height(26)))
             {
                 string adminKey = EditorPrefs.GetString($"ConvAI_RAG_AdminKey_{config.name}", null);
-                string effectiveKey = !string.IsNullOrEmpty(adminKey) ? adminKey : config.runtimeApiKey;
+                string effectiveKey = !string.IsNullOrEmpty(adminKey) ? adminKey : config.GetEffectiveBackendApiKey();
                 RunTestConnection(config, effectiveKey);
             }
             EditorGUI.EndDisabledGroup();

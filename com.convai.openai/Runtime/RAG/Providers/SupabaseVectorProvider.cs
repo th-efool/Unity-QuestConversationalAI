@@ -75,22 +75,8 @@ namespace OpenAI.RAG
                     ["content"] = chunk.text ?? string.Empty
                 };
 
-                // Metadata JSON handling
-                if (!string.IsNullOrWhiteSpace(chunk.metadataJson))
-                {
-                    try
-                    {
-                        chunkObj["metadata"] = JToken.Parse(chunk.metadataJson);
-                    }
-                    catch
-                    {
-                        chunkObj["metadata"] = new JObject { ["raw"] = chunk.metadataJson };
-                    }
-                }
-                else
-                {
-                    chunkObj["metadata"] = new JObject();
-                }
+                chunk.HydrateTenantFromMetadataJson();
+                chunkObj["metadata"] = JToken.Parse(chunk.BuildMergedMetadataJson());
 
                 // Embedding vector handling
                 var embArray = new JArray();
@@ -149,7 +135,7 @@ namespace OpenAI.RAG
         /// <param name="minScore">Minimum cosine similarity threshold (0.0 to 1.0).</param>
         /// <param name="apiKeyOverride">Optional backend API key override.</param>
         /// <returns>Ranked search results and error description if failed.</returns>
-        public async Task<(List<RagSearchResult> results, string error)> QueryAsync(float[] queryEmbedding, int topK, float minScore, string apiKeyOverride = null)
+        public async Task<(List<RagSearchResult> results, string error)> QueryAsync(float[] queryEmbedding, int topK, float minScore, string apiKeyOverride = null, RagTenantFilter filter = null)
         {
             if (queryEmbedding == null || queryEmbedding.Length == 0)
             {
@@ -177,11 +163,19 @@ namespace OpenAI.RAG
                 queryArray.Add(queryEmbedding[i]);
             }
 
+            if (topK <= 0)
+            {
+                topK = _config != null && _config.topK > 0 ? _config.topK : 3;
+            }
+
+            // The RPC has no tenant parameter, so tenant filtering is client-side; over-fetch generously
+            // so smaller tenants are not starved by other tenants' higher-scoring chunks.
+            int rpcCount = (filter != null && !filter.IsEmpty) ? Math.Min(200, Math.Max(topK * 10, topK)) : topK;
             var requestBody = new JObject
             {
                 ["query_embedding"] = queryArray,
                 ["match_threshold"] = minScore,
-                ["match_count"] = topK
+                ["match_count"] = rpcCount
             };
 
             string jsonString = requestBody.ToString(Newtonsoft.Json.Formatting.None);
@@ -213,7 +207,13 @@ namespace OpenAI.RAG
                     return (null, FormatHttpError(request, responseCode, responseText));
                 }
 
-                return ParseQueryResults(responseText, minScore, topK);
+                var parsed = ParseQueryResults(responseText, minScore, rpcCount);
+                if (parsed.results != null && filter != null && !filter.IsEmpty)
+                {
+                    parsed.results.RemoveAll(r => r?.chunk == null || !filter.Matches(r.chunk));
+                    if (parsed.results.Count > topK) parsed.results.RemoveRange(topK, parsed.results.Count - topK);
+                }
+                return parsed;
             }
         }
 
@@ -428,7 +428,7 @@ namespace OpenAI.RAG
         /// via PostgREST pagination so the knowledge base can be mirrored into <see cref="RagLocalIndex"/>.
         /// Endpoint: GET {baseRestUrl}/{tableName}?select=id,document_id,source_name,chunk_index,content,metadata,embedding&amp;order=id.asc&amp;limit=500&amp;offset={offset}
         /// </summary>
-        public async Task<(List<DocumentChunk> chunks, string error)> ExportAllAsync(string apiKeyOverride = null)
+        public async Task<(List<DocumentChunk> chunks, string error)> ExportAllAsync(string apiKeyOverride = null, RagTenantFilter filter = null)
         {
             var all = new List<DocumentChunk>();
             string apiKey = ResolveApiKey(apiKeyOverride);
@@ -445,11 +445,26 @@ namespace OpenAI.RAG
 
             string tableName = GetTableName();
             const int pageSize = 500;
+            string tenantQuery = string.Empty;
+            if (filter != null && !filter.IsEmpty)
+            {
+                // Untagged rows (missing/null/"") are shared with every tenant, matching RagTenantFilter.Matches.
+                var clauses = new List<string>();
+                if (!string.IsNullOrWhiteSpace(filter.corporationCode))
+                    clauses.Add(TenantOr("corporation_code", filter.corporationCode.Trim().ToUpperInvariant()));
+                if (!string.IsNullOrWhiteSpace(filter.factoryCode))
+                    clauses.Add(TenantOr("factory_code", filter.factoryCode.Trim().ToUpperInvariant()));
+                if (clauses.Count > 0)
+                    tenantQuery = "&and=" + Uri.EscapeDataString("(" + string.Join(",", clauses) + ")");
+            }
 
-            for (int page = 0; page < 100; page++)
+            const int maxPages = 100;
+            bool exhausted = false;
+
+            for (int page = 0; page < maxPages; page++)
             {
                 int offset = page * pageSize;
-                string endpoint = $"{baseRestUrl}/{tableName}?select=id,document_id,source_name,chunk_index,content,metadata,embedding&order=id.asc&limit={pageSize}&offset={offset}";
+                string endpoint = $"{baseRestUrl}/{tableName}?select=id,document_id,source_name,chunk_index,content,metadata,embedding{tenantQuery}&order=id.asc&limit={pageSize}&offset={offset}";
 
                 string responseText;
                 using (var request = UnityWebRequest.Get(endpoint))
@@ -476,42 +491,102 @@ namespace OpenAI.RAG
                 }
 
                 List<DocumentChunk> pageChunks;
+                int rawRowCount;
                 try
                 {
-                    pageChunks = await Task.Run(() => ParseExportRows(responseText));
+                    (pageChunks, rawRowCount) = await Task.Run(() => ParseExportRows(responseText));
                 }
                 catch (Exception ex)
                 {
                     return (all, $"Failed to parse Supabase export response: {ex.Message}");
                 }
 
-                if (pageChunks == null || pageChunks.Count == 0)
+                if (pageChunks != null && pageChunks.Count > 0)
                 {
-                    break;
+                    all.AddRange(pageChunks);
                 }
 
-                all.AddRange(pageChunks);
-                if (pageChunks.Count < pageSize)
+                // Stop only when the server returns no rows. Counting parsed chunks (which skip blank
+                // content) or comparing against pageSize would stop early when rows are skipped or when
+                // the server's max-rows setting is lower than pageSize.
+                if (rawRowCount == 0)
                 {
+                    exhausted = true;
                     break;
                 }
+            }
+
+            if (!exhausted)
+            {
+                return (all, $"Supabase export truncated: page cap ({maxPages} pages of {pageSize}) reached with more rows remaining.");
             }
 
             return (all, null);
         }
 
-        private static List<DocumentChunk> ParseExportRows(string json)
+        /// <summary>
+        /// Deletes every row whose <c>document_id</c> equals <paramref name="documentId"/>.
+        /// Used before re-ingesting a document so stale trailing chunks from an older version are removed.
+        /// Endpoint: DELETE {baseRestUrl}/{tableName}?document_id=eq.{documentId}
+        /// </summary>
+        public async Task<(bool ok, string error)> DeleteByDocumentIdAsync(string documentId, string apiKeyOverride = null)
+        {
+            if (string.IsNullOrEmpty(documentId))
+            {
+                return (true, null);
+            }
+
+            string apiKey = ResolveApiKey(apiKeyOverride);
+            if (string.IsNullOrWhiteSpace(apiKey))
+            {
+                return (false, "Supabase API key is missing. Set runtimeApiKey in RagConfig or provide apiKeyOverride.");
+            }
+
+            string baseRestUrl = GetBaseRestUrl();
+            if (string.IsNullOrWhiteSpace(baseRestUrl))
+            {
+                return (false, "Supabase database URI is missing. Set databaseUri in RagConfig.");
+            }
+
+            string endpoint = $"{baseRestUrl}/{GetTableName()}?document_id=eq.{Uri.EscapeDataString(documentId)}";
+            using (var request = new UnityWebRequest(endpoint, UnityWebRequest.kHttpVerbDELETE))
+            {
+                request.downloadHandler = new DownloadHandlerBuffer();
+                request.SetRequestHeader("apikey", apiKey);
+                request.SetRequestHeader("Authorization", $"Bearer {apiKey}");
+                request.timeout = 30;
+
+                try
+                {
+                    await SendWebRequestAsync(request);
+                }
+                catch (Exception ex)
+                {
+                    return (false, $"Network request failed: {ex.Message}");
+                }
+
+                if (request.result != UnityWebRequest.Result.Success)
+                {
+                    string responseText = request.downloadHandler != null ? request.downloadHandler.text : string.Empty;
+                    return (false, FormatHttpError(request, request.responseCode, responseText));
+                }
+
+                return (true, null);
+            }
+        }
+
+        private static (List<DocumentChunk> chunks, int rawRowCount) ParseExportRows(string json)
         {
             var list = new List<DocumentChunk>();
             if (string.IsNullOrWhiteSpace(json))
             {
-                return list;
+                return (list, 0);
             }
 
             var rows = JToken.Parse(json) as JArray;
             if (rows == null)
             {
-                return list;
+                return (list, 0);
             }
 
             foreach (var item in rows)
@@ -533,7 +608,7 @@ namespace OpenAI.RAG
                 list.Add(new DocumentChunk(id, docId, sourceName, chunkIndex, content, embedding, metadataJson));
             }
 
-            return list;
+            return (list, rows.Count);
         }
 
         private static float[] ParseEmbeddingToken(JToken token)
@@ -609,6 +684,13 @@ namespace OpenAI.RAG
             }
 
             return uri;
+        }
+
+        /// <summary>PostgREST logic-tree clause: field equals the tenant code, or the row is untagged.</summary>
+        private static string TenantOr(string field, string code)
+        {
+            string f = "metadata->>" + field;
+            return $"or({f}.eq.\"{code}\",{f}.is.null,{f}.eq.\"\")";
         }
 
         private string GetTableName()

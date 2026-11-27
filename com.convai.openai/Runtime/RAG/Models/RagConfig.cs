@@ -46,20 +46,22 @@ namespace OpenAI.RAG
 
         [Header("Pre-Configured Cloud Vector Database Profiles")]
         [Header("1. Qdrant Cloud")]
-        public string qdrantUrl = "https://e4aa181d-961a-4e8f-b5a5-118166e69d73.sa-east-1-0.aws.cloud.qdrant.io";
+        // Profile fields take precedence over databaseUri / collectionOrTableName when non-empty (see GetEffective*).
+        // They ship empty so a new config never silently talks to somebody else's cluster.
+        public string qdrantUrl = "";
         public string qdrantApiKey = "";
-        public string qdrantCollection = "documents";
+        public string qdrantCollection = "";
 
         [Header("2. Pinecone Serverless")]
-        public string pineconeIndexHost = "https://rag-provider-tests-ieyzlld.svc.aped-4627-b74a.pinecone.io";
+        public string pineconeIndexHost = "";
         public string pineconeApiKey = "";
-        public string pineconeNamespace = "rag-provider-tests";
+        public string pineconeNamespace = "";
 
         [Header("3. Supabase pgvector")]
-        public string supabaseUrl = "https://hfiogejcvbknwhtvotfz.supabase.co";
-        public string supabaseApiKey = "sb_publishable_HqUCMWNAaBI3wa6fRCanrg_9yia5-cr";
-        public string supabaseTable = "rag_test_chunks";
-        public string supabaseRpcFunction = "match_documents";
+        public string supabaseUrl = "";
+        public string supabaseApiKey = "";
+        public string supabaseTable = "";
+        public string supabaseRpcFunction = "";
 
         private void OnValidate()
         {
@@ -151,6 +153,20 @@ namespace OpenAI.RAG
         [Tooltip("Keep a binary copy of the knowledge base in Application.persistentDataPath so the next launch is instant even offline.")]
         public bool persistLocalCacheToDisk = true;
 
+        [Tooltip("Embed the configured warm-up queries at startup to prime the HTTPS connection and make them instant.")]
+        public bool warmUpEmbeddingsOnStart = true;
+
+        [Header("Offline Store Sync (optional)")]
+        [Tooltip("Keep the offline store fresh in the background: re-pull sources on an interval and push app-owned changes when online. Off = sync once at startup (plus manual SyncNowAsync).")]
+        public bool enableBackgroundSync = true;
+
+        [Min(10f)]
+        [Tooltip("Default seconds between pulls of each source (a source can override). Failures retry sooner with backoff.")]
+        public float syncIntervalSeconds = 300f;
+
+        [Tooltip("Compute embeddings on-device for records that arrive without vectors (local notes, REST/scene data) so they are semantically searchable. Keyword search works without it.")]
+        public bool embedRecordsWithoutVectors = true;
+
         [Range(0.2f, 1f)]
         [Tooltip("A keyword (BM25) match is trusted without an embedding call when at least this fraction of the question's terms appear in the top chunk.")]
         public float lexicalConfidence = 0.6f;
@@ -172,6 +188,16 @@ namespace OpenAI.RAG
             "shaft coupling alignment",
             "pump troubleshooting leakage"
         };
+
+        [Header("Multi-Tenant Scope (Corporation / Factory)")]
+        [Tooltip("When enabled, startup cache sync and remote queries filter chunks to the active worker's corporation and factory.")]
+        public bool filterByTenant = true;
+
+        [Tooltip("Optional override; leave blank to inherit corporationCode from linked OpenAIConfig.")]
+        public string corporationCodeOverride = "";
+
+        [Tooltip("Optional override; leave blank to inherit factoryCode from linked OpenAIConfig.")]
+        public string factoryCodeOverride = "";
 
         [Header("Realtime Tool Definition")]
         [Tooltip("Function name registered in AgentToolRegistry for autonomous tool calling.")]
@@ -220,6 +246,40 @@ namespace OpenAI.RAG
 
                 return string.Empty;
             }
+        }
+
+        public OpenAIConfig ResolveOpenAIConfig()
+        {
+            return openAIConfig != null ? openAIConfig : Resources.Load<OpenAIConfig>("OpenAIConfig");
+        }
+
+        public string GetEffectiveCorporationCode()
+        {
+            if (!string.IsNullOrWhiteSpace(corporationCodeOverride))
+                return corporationCodeOverride.Trim().ToUpperInvariant();
+            var cfg = ResolveOpenAIConfig();
+            return cfg != null && !string.IsNullOrWhiteSpace(cfg.corporationCode)
+                ? cfg.corporationCode.Trim().ToUpperInvariant()
+                : string.Empty;
+        }
+
+        public string GetEffectiveFactoryCode()
+        {
+            if (!string.IsNullOrWhiteSpace(factoryCodeOverride))
+                return factoryCodeOverride.Trim().ToUpperInvariant();
+            var cfg = ResolveOpenAIConfig();
+            return cfg != null && !string.IsNullOrWhiteSpace(cfg.factoryCode)
+                ? cfg.factoryCode.Trim().ToUpperInvariant()
+                : string.Empty;
+        }
+
+        public RagTenantFilter GetEffectiveTenantFilter()
+        {
+            if (!filterByTenant) return null;
+            var corp = GetEffectiveCorporationCode();
+            var fac = GetEffectiveFactoryCode();
+            if (string.IsNullOrWhiteSpace(corp) && string.IsNullOrWhiteSpace(fac)) return null;
+            return new RagTenantFilter(corp, fac);
         }
 
         /// <summary>
